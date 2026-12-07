@@ -298,13 +298,26 @@ fn seed() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
 }
 
+/// None on a machine with no usable GPU, such as a build server; the caller's test is skipped.
+#[cfg(test)]
+fn test_engine(data: Option<std::path::PathBuf>) -> Option<Engine> {
+    match Engine::with_data(data) {
+        Ok(engine) => Some(engine),
+        Err(e) if e.starts_with("no GPU adapter") => {
+            eprintln!("skipped: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn renders_a_non_uniform_frame() {
-        let mut engine = Engine::new().expect("a GPU is required for this test");
+        let Some(mut engine) = test_engine(None) else { return };
         engine.resize(64, 64).unwrap();
         let mut pixels = vec![0u8; 64 * 64 * 4];
         engine.frame_bgra(0.016, &mut pixels).unwrap();
@@ -315,7 +328,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn shared_frames_alternate_and_resize() {
-        let mut engine = Engine::new().expect("a GPU is required for this test");
+        let Some(mut engine) = test_engine(None) else { return };
         engine.resize(64, 64).unwrap();
         let a = engine.frame_shared(0.016).unwrap();
         let b = engine.frame_shared(0.016).unwrap();
@@ -337,7 +350,7 @@ mod characters {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let data = root.join("data");
-        let mut engine = Engine::with_data(Some(data.clone())).unwrap();
+        let Some(mut engine) = test_engine(Some(data.clone())) else { return };
         let run = |engine: &mut Engine, cmd: &str, path: &std::path::Path| {
             engine.command(&serde_json::json!({ "cmd": cmd, "path": path }).to_string())
         };
