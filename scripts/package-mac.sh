@@ -1,0 +1,44 @@
+#!/bin/bash
+# Build dist/EpochBrawl.app. Usage: scripts/package-mac.sh [arm64|x64]
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+arch="${1:-arm64}"
+case "$arch" in
+  arm64) rid=osx-arm64; target=aarch64-apple-darwin ;;
+  x64)   rid=osx-x64;   target=x86_64-apple-darwin ;;
+  *) echo "unknown architecture: $arch" >&2; exit 1 ;;
+esac
+
+export DOTNET_CLI_TELEMETRY_OPTOUT=1 AVALONIA_TELEMETRY_OPTOUT=1
+# Keep local folder names out of the binary.
+export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME=/home"
+
+cargo build --release --target "$target"
+publish="target/publish-$rid"
+rm -rf "$publish" dist/EpochBrawl.app
+dotnet publish app -c Release -r "$rid" --self-contained true \
+  -p:EngineDir="$PWD/target/$target/release" -o "$publish"
+
+app=dist/EpochBrawl.app
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp -R "$publish"/. "$app/Contents/MacOS/"
+cp LICENSE NOTICE ASSETS-LICENSE.md "$app/Contents/Resources/"
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' engine/Cargo.toml | head -1)"
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleName</key><string>EpochBrawl</string>
+  <key>CFBundleDisplayName</key><string>EpochBrawl</string>
+  <key>CFBundleIdentifier</key><string>app.epochbrawl.game</string>
+  <key>CFBundleExecutable</key><string>EpochBrawl</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+codesign --force --deep --sign - "$app"
+echo "built $app"

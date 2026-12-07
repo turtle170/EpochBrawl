@@ -1,0 +1,11 @@
+/target/
+**/bin/
+**/obj/
+/dist/
+.DS_Store
+.mcp.json
+.claude/
+Vault/
+Reference/
+.superpowers/
+CLAUDE.md

@@ -1,0 +1,77 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Themes.Fluent;
+using Avalonia.Threading;
+
+namespace EpochBrawl;
+
+internal static class Program
+{
+    /// <summary>Frames to run before printing a report and exiting; 0 for normal use.</summary>
+    public static int SelfTestFrames;
+
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        var index = Array.IndexOf(args, "--selftest");
+        if (index >= 0)
+            SelfTestFrames = args.Length > index + 1 && int.TryParse(args[index + 1], out var n) ? n : 120;
+        return AppBuilder.Configure<App>().UsePlatformDetect().StartWithClassicDesktopLifetime(args);
+    }
+}
+
+internal sealed class App : Application
+{
+    public override void Initialize() => Styles.Add(new FluentTheme());
+
+    public override void OnFrameworkInitializationCompleted()
+    {
+        if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            Native.Engine engine;
+            try
+            {
+                engine = Native.Engine.Create();
+            }
+            catch (InvalidOperationException ex)
+            {
+                Console.Error.WriteLine(ex.Message);
+                desktop.MainWindow = new Window
+                {
+                    Title = "EpochBrawl",
+                    Width = 520,
+                    Height = 160,
+                    Content = new TextBlock { Text = ex.Message, TextWrapping = Avalonia.Media.TextWrapping.Wrap, Margin = new Thickness(24) },
+                };
+                return;
+            }
+
+            var window = new MainWindow(engine);
+            desktop.MainWindow = window;
+            desktop.Exit += (_, _) => engine.Dispose();
+            if (Program.SelfTestFrames > 0) RunSelfTest(desktop, window.View);
+        }
+
+        base.OnFrameworkInitializationCompleted();
+    }
+
+    private static void RunSelfTest(IClassicDesktopStyleApplicationLifetime desktop, GameView view)
+    {
+        var done = false;
+        view.Frame += () =>
+        {
+            if (done || view.Frames < Program.SelfTestFrames) return;
+            done = true;
+            Console.WriteLine($"selftest path={(view.SharedTexture ? "shared-texture" : "copied-frames")} " +
+                              $"frames={view.Frames} work_ms={view.WorkMilliseconds / view.Frames:F2}");
+            Dispatcher.UIThread.Post(() => desktop.Shutdown(0));
+        };
+        DispatcherTimer.RunOnce(() =>
+        {
+            if (done) return;
+            Console.WriteLine($"selftest FAILED: only {view.Frames} frames");
+            desktop.Shutdown(1);
+        }, TimeSpan.FromSeconds(60));
+    }
+}

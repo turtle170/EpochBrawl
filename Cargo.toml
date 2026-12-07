@@ -1,0 +1,11 @@
+[workspace]
+members = ["engine"]
+resolver = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "unwind"
+
+[profile.dev.package."*"]
+opt-level = 3

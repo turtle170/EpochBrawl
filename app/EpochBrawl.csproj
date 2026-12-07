@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>EpochBrawl</AssemblyName>
+    <RootNamespace>EpochBrawl</RootNamespace>
+    <!-- Keep local folder names out of the binaries. -->
+    <PathMap>$(MSBuildProjectDirectory)=/src/app</PathMap>
+    <DebugType>none</DebugType>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Desktop" Version="12.2.1" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="12.2.1" />
+    <!-- Avalonia's build telemetry sender. Excluded: this project collects nothing, builds included. -->
+    <PackageReference Include="Avalonia.BuildServices" Version="12.0.0" ExcludeAssets="all" PrivateAssets="all" />
+  </ItemGroup>
+  <PropertyGroup>
+    <CargoProfile Condition="'$(CargoProfile)' == ''">release</CargoProfile>
+    <EngineDir>$(MSBuildProjectDirectory)/../target/$(CargoProfile)</EngineDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="$(EngineDir)/libepoch_engine.dylib" Condition="Exists('$(EngineDir)/libepoch_engine.dylib')" Link="libepoch_engine.dylib" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(EngineDir)/epoch_engine.dll" Condition="Exists('$(EngineDir)/epoch_engine.dll')" Link="epoch_engine.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>
