@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Platform;
 using Avalonia.Threading;
 
 namespace EpochBrawl;
@@ -18,6 +19,7 @@ internal sealed class MainWindow : Window
     public MainWindow(Native.Engine engine)
     {
         Title = "EpochBrawl";
+        Icon = new WindowIcon(AssetLoader.Open(new Uri("avares://EpochBrawl/icon.ico")));
         Width = 1360;
         Height = 860;
         MinWidth = 960;

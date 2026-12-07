@@ -10,6 +10,7 @@
     <!-- Keep local folder names out of the binaries. -->
     <PathMap>$(MSBuildProjectDirectory)=/src/app</PathMap>
     <DebugType>none</DebugType>
+    <ApplicationIcon>../assets/graphics/icon.ico</ApplicationIcon>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
   </PropertyGroup>
   <ItemGroup>
@@ -23,6 +24,9 @@
     <CargoProfile Condition="'$(CargoProfile)' == ''">release</CargoProfile>
     <EngineDir>$(MSBuildProjectDirectory)/../target/$(CargoProfile)</EngineDir>
   </PropertyGroup>
+  <ItemGroup>
+    <AvaloniaResource Include="../assets/graphics/icon.ico" Link="icon.ico" />
+  </ItemGroup>
   <ItemGroup>
     <None Include="$(EngineDir)/libepoch_engine.dylib" Condition="Exists('$(EngineDir)/libepoch_engine.dylib')" Link="libepoch_engine.dylib" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="$(EngineDir)/epoch_engine.dll" Condition="Exists('$(EngineDir)/epoch_engine.dll')" Link="epoch_engine.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
