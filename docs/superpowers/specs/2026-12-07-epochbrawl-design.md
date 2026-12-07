@@ -1,6 +1,6 @@
 # EpochBrawl design
 
-Date: 2026-12-07. Status: draft, awaiting owner approval. Working folder name: DarwinBox (the project's former name).
+Date: 2026-12-07. Status: approved for building on 2026-12-07 (the owner asked to build until published without further design questions). Working folder name: DarwinBox (the project's former name).
 
 Marking: statements without a mark are the owner's decisions. **[Call]** marks a decision made by the author that the owner can overturn. **[Open]** marks a point that needs the owner.
 
@@ -65,14 +65,14 @@ EpochBrawl is a desktop battle sandbox for general entertainment. A player place
 - 2D pixel-art fighters in a lit, low-poly 3D world.
 - 3D buildings and visual effects. Buildings crumble into small cubes.
 - Visual assets are made in Blender. Sound effects are made with the local sfx-api tool.
-- **[Open]** Camera. **[Call]** proposal: a tilted three-quarter view with pan and zoom, so the player can both paint on the map and read the pixel fighters.
+- **[Call]** Camera: a tilted three-quarter view with pan and zoom, so the player can both paint on the map and read the pixel fighters.
 
 ### Buildings
 - Fighters enter, climb, and break holes through them. A hole can be used as cover or as a passage.
 - **[Call]** Buildings are made of small blocks, so a hole appears where the damage lands.
 - **[Call]** Walls and roofs near hidden fighters fade so the player can see inside.
 - **[Call]** Bombs destroy many blocks, cavalry charges and musket shots few, arrows none.
-- **[Open]** Simulation space. The owner said characters and movement are 2D. **[Call]** proposal: fighters move on a 2D ground plane plus discrete floor levels (ground, upper floors, roof), connected by stairs and ladders. No free 3D movement. Structural collapse is limited to unsupported blocks falling.
+- **[Call]** Simulation space. The owner said characters and movement are 2D, so fighters move on a 2D ground plane plus discrete floor levels (ground, upper floors, roof), connected by stairs and ladders. No free 3D movement. Structural collapse is limited to unsupported blocks falling.
 
 ## 5. Learning
 
@@ -88,7 +88,7 @@ EpochBrawl is a desktop battle sandbox for general entertainment. A player place
 - **[Call]** One brain per fighter type, shared by every fighter of that type, whatever its side.
 - **[Call]** Practice fights use mixed teams, so brains learn to work with other types.
 - **[Call]** Besides the visible fight, headless practice fights run on spare CPU cores. A player setting limits how much CPU they use. Visible frame rate has priority.
-- **[Call]** The head start is a general brain that we train offline on the development machine, across randomised characters, and ship with the app. New custom characters start from it too.
+- **[Call]** The head start is built into the new brain: its starting weights favour approaching and attacking. This replaces an earlier plan to ship a brain pretrained offline. New custom characters start the same way.
 - **[Call]** Sliders change reward weights and learning speed, for example aggressive against cautious and loner against team player. The advanced panel exposes PPO settings and individual rewards.
 
 ### What a brain sees and does
@@ -137,7 +137,7 @@ Scripts run inside training fights, so their cost multiplies. The builder must m
 - **[Call]** Verify a checksum for every download.
 - **[Call]** Install per user without administrator rights where the system allows it.
 - **[Call]** macOS: ad hoc signature with `codesign -s -`.
-- **[Open]** Windows signing. The owner asked for signing on the user's machine. The author recommends not doing it on Windows, because trusting a self-made certificate adds to the user's trust store and weakens that computer.
+- **[Call]** Windows signing: not done, although the owner asked for signing on the user's machine, because trusting a self-made certificate adds to the user's trust store and weakens that computer.
 - **[Open]** Where releases are hosted.
 
 ### Anonymity before the first commit or release
@@ -199,9 +199,6 @@ One design, built in order. Each stage ends with something that runs. Each gets 
 - Stat and balance numbers for the fighters.
 
 ## 13. Open for the owner
-1. Simulation space: ground plane with floor levels, as proposed in section 4?
-2. Camera: tilted three-quarter view?
-3. Windows code signing: skip it, or do it anyway?
-4. Is there a Windows machine to test on?
-5. Where will releases be hosted, with an account that keeps the owner anonymous?
-6. May the name "EpochBrawl" be searched on the web for clashes?
+1. Is there a Windows machine to test on?
+2. Where will releases be hosted, with an account that keeps the owner anonymous?
+3. May the name "EpochBrawl" be searched on the web for clashes?

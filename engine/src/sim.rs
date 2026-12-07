@@ -1,0 +1,918 @@
+//! The headless battle: fixed 30 Hz ticks, deterministic for a given seed.
+
+use crate::fighter::{FighterDef, Look, Move, MoveKind, SLOTS};
+use crate::world::{Cell, World, H, UNREACHABLE, W};
+
+pub const TICK: f32 = 1.0 / 30.0;
+/// A fighter picks a new action this often.
+pub const DECIDE_TICKS: u64 = 6;
+pub const MAX_FIGHTERS: usize = 400;
+pub const SIDES: usize = 4;
+
+pub const MOVE_ACTIONS: usize = 8;
+pub const SLOT_ACTIONS: usize = SLOTS + 1;
+pub const TARGET_ACTIONS: usize = 3;
+
+pub mod movement {
+    pub const STAY: u8 = 0;
+    pub const APPROACH: u8 = 1;
+    pub const RETREAT: u8 = 2;
+    pub const STRAFE_LEFT: u8 = 3;
+    pub const STRAFE_RIGHT: u8 = 4;
+    pub const TO_ALLY: u8 = 5;
+    pub const COVER: u8 = 6;
+    pub const HIGH: u8 = 7;
+}
+
+pub mod target {
+    pub const NEAREST: u8 = 0;
+    pub const WEAKEST: u8 = 1;
+    pub const HURT_ALLY: u8 = 2;
+}
+
+/// What a brain asks for. `slot` 0 means no move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Action {
+    pub movement: u8,
+    pub slot: u8,
+    pub target: u8,
+}
+
+/// Running totals a trainer reads and resets.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tally {
+    pub dealt: f32,
+    pub taken: f32,
+    pub healed: f32,
+    pub kills: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Dash {
+    vx: f32,
+    vy: f32,
+    left: f32,
+    power: f32,
+    block_damage: u8,
+}
+
+#[derive(Clone)]
+pub struct Fighter {
+    pub id: u32,
+    pub kind: usize,
+    pub side: u8,
+    pub x: f32,
+    pub y: f32,
+    pub z: i32,
+    /// Position one tick ago, for smooth drawing.
+    pub prev: (f32, f32),
+    pub hp: f32,
+    pub cooldowns: [f32; SLOTS],
+    pub action: Action,
+    pub facing: f32,
+    /// Seconds left of the attack pose.
+    pub attacking: f32,
+    /// Seconds left of the damage flash.
+    pub hurt: f32,
+    pub moving: bool,
+    pub tally: Tally,
+    dash: Option<Dash>,
+    /// Where "take cover" is heading.
+    cover: Option<Cell>,
+}
+
+impl Fighter {
+    pub fn alive(&self) -> bool {
+        self.hp > 0.0
+    }
+
+    pub fn pos(&self) -> (f32, f32, i32) {
+        (self.x, self.y, self.z)
+    }
+
+    pub fn cell(&self) -> Cell {
+        Cell::at(self.x, self.y, self.z)
+    }
+
+    fn distance(&self, other: &Fighter) -> f32 {
+        (self.x - other.x).hypot(self.y - other.y)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Projectile {
+    pub x: f32,
+    pub y: f32,
+    pub z: i32,
+    pub vx: f32,
+    pub vy: f32,
+    left: f32,
+    power: f32,
+    block_damage: u8,
+    /// Above zero the projectile is a bomb with this blast radius.
+    pub radius: f32,
+    pub look: Look,
+    side: u8,
+    owner: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum EventKind {
+    Swing,
+    Bow,
+    Musket,
+    Heal,
+    Explosion,
+    Break,
+    Hit,
+    Death,
+    Dash,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Event {
+    pub kind: EventKind,
+    pub x: f32,
+    pub y: f32,
+    pub z: i32,
+    pub side: u8,
+    pub facing: f32,
+    pub radius: f32,
+}
+
+/// Small deterministic generator (xorshift).
+#[derive(Clone)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    /// Uniform in [0, 1).
+    pub fn f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    pub fn below(&mut self, n: usize) -> usize {
+        (self.next_u64() % n.max(1) as u64) as usize
+    }
+}
+
+pub struct Sim {
+    pub world: World,
+    pub defs: Vec<FighterDef>,
+    pub fighters: Vec<Fighter>,
+    pub projectiles: Vec<Projectile>,
+    pub events: Vec<Event>,
+    pub tick: u64,
+    pub rng: Rng,
+    next_id: u32,
+    /// Per side: path distances to the nearest enemy.
+    paths: Vec<Vec<u16>>,
+    high: Vec<u16>,
+    paths_version: u32,
+}
+
+impl Sim {
+    pub fn new(defs: Vec<FighterDef>, seed: u64) -> Self {
+        Self {
+            world: World::new(),
+            defs,
+            fighters: Vec::new(),
+            projectiles: Vec::new(),
+            events: Vec::new(),
+            tick: 0,
+            rng: Rng::new(seed),
+            next_id: 1,
+            paths: vec![Vec::new(); SIDES],
+            high: Vec::new(),
+            paths_version: 0,
+        }
+    }
+
+    /// Place a fighter. None if the tile cannot be stood on or the field is full.
+    pub fn spawn(&mut self, kind: usize, side: u8, x: f32, y: f32) -> Option<u32> {
+        if kind >= self.defs.len() || side as usize >= SIDES || !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        if self.fighters.len() >= MAX_FIGHTERS || !self.world.walkable(Cell::at(x, y, 0)) {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.fighters.push(Fighter {
+            id,
+            kind,
+            side,
+            x,
+            y,
+            z: 0,
+            prev: (x, y),
+            hp: self.defs[kind].hp,
+            cooldowns: [0.0; SLOTS],
+            action: Action::default(),
+            facing: if x < W as f32 / 2.0 { 1.0 } else { -1.0 },
+            attacking: 0.0,
+            hurt: 0.0,
+            moving: false,
+            tally: Tally::default(),
+            dash: None,
+            cover: None,
+        });
+        Some(id)
+    }
+
+    pub fn index_of(&self, id: u32) -> Option<usize> {
+        self.fighters.binary_search_by_key(&id, |f| f.id).ok()
+    }
+
+    /// Remove the dead. Indices change; ids do not.
+    pub fn sweep(&mut self) {
+        self.fighters.retain(|f| f.alive());
+    }
+
+    pub fn clear(&mut self) {
+        self.fighters.clear();
+        self.projectiles.clear();
+        self.events.clear();
+    }
+
+    /// Living fighters per side.
+    pub fn sides(&self) -> [usize; SIDES] {
+        let mut counts = [0; SIDES];
+        for f in self.fighters.iter().filter(|f| f.alive()) {
+            counts[f.side as usize] += 1;
+        }
+        counts
+    }
+
+    fn enemies(&self, i: usize) -> impl Iterator<Item = (usize, &Fighter)> {
+        let side = self.fighters[i].side;
+        self.fighters.iter().enumerate().filter(move |(_, f)| f.alive() && f.side != side)
+    }
+
+    fn allies(&self, i: usize) -> impl Iterator<Item = (usize, &Fighter)> {
+        let side = self.fighters[i].side;
+        self.fighters.iter().enumerate().filter(move |(j, f)| *j != i && f.alive() && f.side == side)
+    }
+
+    /// Enemies by distance, floors counting as extra distance.
+    pub fn nearest_enemy(&self, i: usize) -> Option<usize> {
+        let me = &self.fighters[i];
+        self.enemies(i)
+            .map(|(j, f)| (j, me.distance(f) + (me.z - f.z).abs() as f32 * 4.0))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(j, _)| j)
+    }
+
+    fn reaches(&self, i: usize, j: usize, m: &Move) -> bool {
+        let (a, b) = (&self.fighters[i], &self.fighters[j]);
+        let reach = m.range + self.defs[a.kind].radius + self.defs[b.kind].radius;
+        if a.distance(b) > reach {
+            return false;
+        }
+        match m.kind {
+            // Hand to hand and charges stay on one floor.
+            MoveKind::Melee | MoveKind::Dash if a.z != b.z => false,
+            // Anything that breaks blocks may be aimed at someone behind them.
+            _ => m.block_damage > 0 || self.world.line_of_sight(a.pos(), b.pos()),
+        }
+    }
+
+    /// Whom move `m` would act on for a given target choice.
+    fn pick_target(&self, i: usize, m: &Move, choice: u8) -> Option<usize> {
+        if m.heals() {
+            let hurt = |f: &Fighter| f.hp / self.defs[f.kind].hp;
+            return self
+                .allies(i)
+                .chain(std::iter::once((i, &self.fighters[i])))
+                .filter(|(j, f)| hurt(f) < 0.95 && (*j == i || self.reaches(i, *j, m)))
+                .min_by(|a, b| hurt(a.1).total_cmp(&hurt(b.1)))
+                .map(|(j, _)| j);
+        }
+        let me = &self.fighters[i];
+        let in_reach = self.enemies(i).filter(|(j, _)| self.reaches(i, *j, m));
+        if choice == target::WEAKEST {
+            in_reach.min_by(|a, b| a.1.hp.total_cmp(&b.1.hp)).map(|(j, _)| j)
+        } else {
+            in_reach.min_by(|a, b| me.distance(a.1).total_cmp(&me.distance(b.1))).map(|(j, _)| j)
+        }
+    }
+
+    /// Bit 0 (no move) is always set; bit n is set when move n can be used right now.
+    pub fn usable(&self, i: usize) -> u8 {
+        let f = &self.fighters[i];
+        let mut mask = 1;
+        for (slot, m) in self.defs[f.kind].moves.iter().take(SLOTS).enumerate() {
+            if f.cooldowns[slot] <= 0.0 && self.pick_target(i, m, target::NEAREST).is_some() {
+                mask |= 1 << (slot + 1);
+            }
+        }
+        mask
+    }
+
+    /// Give a fighter its action until the next decision.
+    pub fn act(&mut self, i: usize, action: Action) {
+        let action = Action {
+            movement: action.movement.min(MOVE_ACTIONS as u8 - 1),
+            slot: action.slot.min(SLOTS as u8),
+            target: action.target.min(TARGET_ACTIONS as u8 - 1),
+        };
+        let cover = (action.movement == movement::COVER).then(|| self.find_cover(i)).flatten();
+        let f = &mut self.fighters[i];
+        f.action = action;
+        f.cover = cover;
+    }
+
+    fn find_cover(&self, i: usize) -> Option<Cell> {
+        let enemy = self.nearest_enemy(i)?;
+        let from = self.fighters[enemy].pos();
+        self.world.search(self.fighters[i].cell(), 7, |c| {
+            !self.world.line_of_sight(from, (c.x as f32 + 0.5, c.y as f32 + 0.5, c.z))
+        })
+    }
+
+    fn refresh_paths(&mut self) {
+        if self.tick % 10 != 0 && self.paths_version == self.world.version && !self.high.is_empty() {
+            return;
+        }
+        if self.paths_version != self.world.version || self.high.is_empty() {
+            let world = &self.world;
+            let roofs = (1..crate::world::LEVELS)
+                .flat_map(|z| (0..H).flat_map(move |y| (0..W).map(move |x| Cell::new(x, y, z))))
+                .filter(|c| world.walkable(*c));
+            self.high = world.flow_field(roofs);
+            self.paths_version = world.version;
+        }
+        let present = self.sides();
+        for side in 0..SIDES {
+            if present[side] == 0 {
+                self.paths[side].clear();
+                continue;
+            }
+            let goals = self.fighters.iter().filter(|f| f.alive() && f.side as usize != side).map(|f| f.cell());
+            self.paths[side] = self.world.flow_field(goals);
+        }
+    }
+
+    /// Direction to head in this tick, and a floor change if standing on a ladder.
+    fn heading(&self, i: usize) -> (f32, f32, Option<i32>) {
+        let me = &self.fighters[i];
+        let enemy = self.nearest_enemy(i).map(|j| &self.fighters[j]);
+        let towards = |x: f32, y: f32| (x - me.x, y - me.y, None);
+        let along = |field: &[u16]| -> Option<(f32, f32, Option<i32>)> {
+            let here = me.cell();
+            if field.is_empty() || !here.inside() || field[here.index()] == UNREACHABLE {
+                return None;
+            }
+            let next = self.world.next_step(field, here)?;
+            let (cx, cy) = (next.x as f32 + 0.5, next.y as f32 + 0.5);
+            if next.z != here.z {
+                // Climb from the middle of the ladder tile.
+                let (dx, dy) = (here.x as f32 + 0.5 - me.x, here.y as f32 + 0.5 - me.y);
+                return Some(if dx.hypot(dy) < 0.2 { (0.0, 0.0, Some(next.z)) } else { (dx, dy, None) });
+            }
+            Some((cx - me.x, cy - me.y, None))
+        };
+        match me.action.movement {
+            movement::APPROACH => {
+                let Some(e) = enemy else { return (0.0, 0.0, None) };
+                if e.z == me.z && self.world.line_of_sight(me.pos(), e.pos()) {
+                    towards(e.x, e.y)
+                } else {
+                    along(&self.paths[me.side as usize]).unwrap_or_else(|| towards(e.x, e.y))
+                }
+            }
+            movement::RETREAT => enemy.map_or((0.0, 0.0, None), |e| (me.x - e.x, me.y - e.y, None)),
+            movement::STRAFE_LEFT => enemy.map_or((0.0, 0.0, None), |e| (e.y - me.y, me.x - e.x, None)),
+            movement::STRAFE_RIGHT => enemy.map_or((0.0, 0.0, None), |e| (me.y - e.y, e.x - me.x, None)),
+            movement::TO_ALLY => {
+                let hurt = |f: &Fighter| f.hp / self.defs[f.kind].hp;
+                match self.allies(i).min_by(|a, b| hurt(a.1).total_cmp(&hurt(b.1))) {
+                    Some((_, a)) if me.distance(a) > 1.2 => towards(a.x, a.y),
+                    _ => (0.0, 0.0, None),
+                }
+            }
+            movement::COVER => match me.cover {
+                Some(c) if c != me.cell() => {
+                    let field = self.world.flow_field([c]);
+                    along(&field).unwrap_or((0.0, 0.0, None))
+                }
+                _ => (0.0, 0.0, None),
+            },
+            movement::HIGH => along(&self.high).unwrap_or((0.0, 0.0, None)),
+            _ => (0.0, 0.0, None),
+        }
+    }
+
+    fn stands(&self, x: f32, y: f32, z: i32, radius: f32, dx: f32, dy: f32) -> bool {
+        // Keep the body, not just the centre, out of blocks.
+        let ahead = |d: f32| if d == 0.0 { 0.0 } else { d.signum() * radius * 0.6 };
+        self.world.walkable(Cell::at(x + ahead(dx), y + ahead(dy), z))
+    }
+
+    /// Move by (dx, dy), sliding along blocks. Returns true if anything stopped it.
+    fn slide(&mut self, i: usize, dx: f32, dy: f32) -> bool {
+        let f = &self.fighters[i];
+        let (mut x, mut y, z, radius) = (f.x, f.y, f.z, self.defs[f.kind].radius);
+        let mut stopped = false;
+        if dx != 0.0 {
+            if self.stands(x + dx, y, z, radius, dx, 0.0) {
+                x += dx;
+            } else {
+                stopped = true;
+            }
+        }
+        if dy != 0.0 {
+            if self.stands(x, y + dy, z, radius, 0.0, dy) {
+                y += dy;
+            } else {
+                stopped = true;
+            }
+        }
+        let f = &mut self.fighters[i];
+        f.x = x;
+        f.y = y;
+        stopped
+    }
+
+    fn event(&mut self, kind: EventKind, at: (f32, f32, i32), side: u8, facing: f32, radius: f32) {
+        self.events.push(Event { kind, x: at.0, y: at.1, z: at.2, side, facing, radius });
+    }
+
+    /// Reduce health. `by` is credited for the damage and the kill.
+    pub fn hurt(&mut self, i: usize, amount: f32, by: u32) {
+        let armor = self.defs[self.fighters[i].kind].armor;
+        let f = &mut self.fighters[i];
+        if !f.alive() || amount <= 0.0 {
+            return;
+        }
+        let dealt = (amount * (1.0 - armor)).min(f.hp);
+        f.hp -= dealt;
+        f.hurt = 0.15;
+        f.tally.taken += dealt;
+        let (at, side, dead) = (f.pos(), f.side, !f.alive());
+        if let Some(a) = self.index_of(by) {
+            if self.fighters[a].side != side {
+                self.fighters[a].tally.dealt += dealt;
+                if dead {
+                    self.fighters[a].tally.kills += 1.0;
+                }
+            }
+        }
+        self.event(if dead { EventKind::Death } else { EventKind::Hit }, at, side, 1.0, 0.0);
+    }
+
+    pub fn heal(&mut self, i: usize, amount: f32, by: u32) {
+        let max = self.defs[self.fighters[i].kind].hp;
+        let f = &mut self.fighters[i];
+        if !f.alive() || amount <= 0.0 {
+            return;
+        }
+        let healed = amount.min(max - f.hp).max(0.0);
+        f.hp += healed;
+        let (at, side) = (f.pos(), f.side);
+        if let Some(a) = self.index_of(by) {
+            self.fighters[a].tally.healed += healed;
+        }
+        self.event(EventKind::Heal, at, side, 1.0, 0.0);
+    }
+
+    /// Push a fighter away from a point without moving it into blocks.
+    pub fn knock(&mut self, i: usize, from: (f32, f32), distance: f32) {
+        let f = &self.fighters[i];
+        let (dx, dy) = (f.x - from.0, f.y - from.1);
+        let length = dx.hypot(dy);
+        if length > 0.01 {
+            self.slide(i, dx / length * distance, dy / length * distance);
+        }
+    }
+
+    pub fn damage_block(&mut self, cell: Cell, amount: u8) {
+        for c in self.world.damage(cell, amount) {
+            self.event(EventKind::Break, (c.x as f32 + 0.5, c.y as f32 + 0.5, c.z), 0, 1.0, 0.0);
+        }
+    }
+
+    /// Hurt every enemy of `side` near a point and break the blocks there.
+    pub fn explode(&mut self, at: (f32, f32, i32), radius: f32, power: f32, block_damage: u8, side: u8, owner: u32) {
+        self.event(EventKind::Explosion, at, side, 1.0, radius);
+        for j in 0..self.fighters.len() {
+            let f = &self.fighters[j];
+            if f.alive() && f.side != side && f.z == at.2 && (f.x - at.0).hypot(f.y - at.1) <= radius + self.defs[f.kind].radius {
+                self.hurt(j, power, owner);
+                self.knock(j, (at.0, at.1), 0.5);
+            }
+        }
+        let r = radius.ceil() as i32;
+        let centre = Cell::at(at.0, at.1, at.2);
+        for y in -r..=r {
+            for x in -r..=r {
+                let c = Cell::new(centre.x + x, centre.y + y, centre.z);
+                if (c.x as f32 + 0.5 - at.0).hypot(c.y as f32 + 0.5 - at.1) <= radius {
+                    self.damage_block(c, block_damage);
+                }
+            }
+        }
+    }
+
+    pub fn shoot(&mut self, i: usize, to: (f32, f32), m: &Move) {
+        let f = &self.fighters[i];
+        let (dx, dy) = (to.0 - f.x, to.1 - f.y);
+        let length = dx.hypot(dy).max(0.01);
+        let bomb = m.kind == MoveKind::Explosion;
+        let speed = match m.look {
+            _ if bomb => 9.0,
+            Look::Arrow => 17.0,
+            Look::Shot => 36.0,
+            Look::Shuriken => 13.0,
+        };
+        let projectile = Projectile {
+            x: f.x,
+            y: f.y,
+            z: f.z,
+            vx: dx / length * speed,
+            vy: dy / length * speed,
+            left: if bomb { length.min(m.range) } else { m.range + 1.0 },
+            power: m.power,
+            block_damage: m.block_damage,
+            radius: if bomb { m.radius.max(0.5) } else { 0.0 },
+            look: m.look,
+            side: f.side,
+            owner: f.id,
+        };
+        let (at, side, facing) = (f.pos(), f.side, f.facing);
+        self.projectiles.push(projectile);
+        let kind = if !bomb && m.look == Look::Shot { EventKind::Musket } else { EventKind::Bow };
+        self.event(kind, at, side, facing, 0.0);
+    }
+
+    /// Carry out a built-in move on fighter `t`.
+    fn perform(&mut self, i: usize, t: usize, m: &Move) {
+        let (from, side, id, facing) = {
+            let f = &self.fighters[i];
+            (f.pos(), f.side, f.id, f.facing)
+        };
+        let to = self.fighters[t].pos();
+        match m.kind {
+            MoveKind::Melee => {
+                self.event(EventKind::Swing, from, side, facing, m.range);
+                match self.world.blocker(from, to) {
+                    Some(cell) => self.damage_block(cell, m.block_damage),
+                    None => {
+                        self.hurt(t, m.power, id);
+                        self.knock(t, (from.0, from.1), 0.25);
+                    }
+                }
+            }
+            MoveKind::Projectile | MoveKind::Explosion => self.shoot(i, (to.0, to.1), m),
+            MoveKind::Heal => self.heal(t, m.power, id),
+            MoveKind::Dash => {
+                let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+                let length = dx.hypot(dy).max(0.01);
+                self.fighters[i].dash = Some(Dash {
+                    vx: dx / length * 13.0,
+                    vy: dy / length * 13.0,
+                    left: m.range,
+                    power: m.power,
+                    block_damage: m.block_damage,
+                });
+                self.event(EventKind::Dash, from, side, facing, 0.0);
+            }
+        }
+    }
+
+    fn try_move(&mut self, i: usize) {
+        let f = &self.fighters[i];
+        let slot = f.action.slot as usize;
+        if slot == 0 || f.dash.is_some() || f.cooldowns[slot - 1] > 0.0 {
+            return;
+        }
+        let Some(m) = self.defs[f.kind].moves.get(slot - 1).cloned() else { return };
+        let Some(t) = self.pick_target(i, &m, f.action.target) else { return };
+        let dx = self.fighters[t].x - self.fighters[i].x;
+        let f = &mut self.fighters[i];
+        f.cooldowns[slot - 1] = m.cooldown;
+        f.attacking = 0.25;
+        if dx.abs() > 0.05 {
+            f.facing = dx.signum();
+        }
+        self.perform(i, t, &m);
+    }
+
+    fn dash_step(&mut self, i: usize, mut dash: Dash) {
+        let step = (dash.vx * TICK, dash.vy * TICK);
+        let (side, id, z, radius, from) = {
+            let f = &self.fighters[i];
+            (f.side, f.id, f.z, self.defs[f.kind].radius, (f.x, f.y))
+        };
+        if self.slide(i, step.0, step.1) {
+            let ahead = Cell::at(from.0 + step.0.signum() * (radius + 0.4), from.1 + step.1.signum() * (radius + 0.4), z);
+            self.damage_block(ahead, dash.block_damage);
+            self.fighters[i].dash = None;
+            return;
+        }
+        let me = (self.fighters[i].x, self.fighters[i].y);
+        let hit = self.fighters.iter().position(|f| {
+            f.alive() && f.side != side && f.z == z && (f.x - me.0).hypot(f.y - me.1) <= radius + self.defs[f.kind].radius + 0.25
+        });
+        if let Some(j) = hit {
+            self.hurt(j, dash.power, id);
+            self.knock(j, from, 0.8);
+            self.fighters[i].dash = None;
+            return;
+        }
+        dash.left -= step.0.hypot(step.1);
+        self.fighters[i].dash = (dash.left > 0.0).then_some(dash);
+    }
+
+    fn move_projectiles(&mut self) {
+        let mut live = std::mem::take(&mut self.projectiles);
+        live.retain_mut(|p| {
+            // Several small steps, so fast shots cannot skip over a fighter or a block.
+            let distance = p.vx.hypot(p.vy) * TICK;
+            let steps = (distance / 0.3).ceil().max(1.0) as i32;
+            for _ in 0..steps {
+                let (x, y) = (p.x + p.vx * TICK / steps as f32, p.y + p.vy * TICK / steps as f32);
+                p.left -= distance / steps as f32;
+                let cell = Cell::at(x, y, p.z);
+                let wall = !(0.0..W as f32).contains(&x) || !(0.0..H as f32).contains(&y) || self.world.wall(cell) > 0;
+                if !wall {
+                    p.x = x;
+                    p.y = y;
+                }
+                if p.radius > 0.0 {
+                    if wall || p.left <= 0.0 {
+                        self.explode((p.x, p.y, p.z), p.radius, p.power, p.block_damage, p.side, p.owner);
+                        return false;
+                    }
+                    continue;
+                }
+                if wall {
+                    self.damage_block(cell, p.block_damage);
+                    return false;
+                }
+                let hit = self.fighters.iter().position(|f| {
+                    f.alive() && f.side != p.side && f.z == p.z && (f.x - p.x).hypot(f.y - p.y) <= self.defs[f.kind].radius + 0.15
+                });
+                if let Some(j) = hit {
+                    self.hurt(j, p.power, p.owner);
+                    return false;
+                }
+                if p.left <= 0.0 {
+                    return false;
+                }
+            }
+            true
+        });
+        // Anything spawned while resolving hits stays too.
+        live.append(&mut self.projectiles);
+        self.projectiles = live;
+    }
+
+    /// Keep fighters from standing inside each other.
+    fn separate(&mut self) {
+        // shortcut: checks every pair, use a tile grid if the fighter cap grows well past 400.
+        for i in 0..self.fighters.len() {
+            for j in i + 1..self.fighters.len() {
+                let (a, b) = (&self.fighters[i], &self.fighters[j]);
+                if !a.alive() || !b.alive() || a.z != b.z {
+                    continue;
+                }
+                let gap = self.defs[a.kind].radius + self.defs[b.kind].radius;
+                let (dx, dy) = (b.x - a.x, b.y - a.y);
+                if dx.abs() >= gap || dy.abs() >= gap {
+                    continue;
+                }
+                let d = dx.hypot(dy);
+                if d >= gap {
+                    continue;
+                }
+                let (nx, ny) = if d > 0.001 { (dx / d, dy / d) } else { (1.0, 0.0) };
+                let push = (gap - d) * 0.25;
+                self.slide(i, -nx * push, -ny * push);
+                self.slide(j, nx * push, ny * push);
+            }
+        }
+    }
+
+    /// Fighters on a floor that is gone drop down; fighters inside a new block step out.
+    fn settle(&mut self) {
+        for i in 0..self.fighters.len() {
+            let f = &self.fighters[i];
+            if !f.alive() || self.world.walkable(f.cell()) {
+                continue;
+            }
+            let cell = f.cell();
+            let below = (0..cell.z).rev().map(|z| Cell::new(cell.x, cell.y, z)).find(|c| self.world.walkable(*c));
+            if let Some(c) = below {
+                let floors = (cell.z - c.z) as f32;
+                self.fighters[i].z = c.z;
+                self.hurt(i, 8.0 * floors, 0);
+                continue;
+            }
+            let out = (1..6i32).find_map(|r| {
+                (-r..=r)
+                    .flat_map(|dy| (-r..=r).map(move |dx| Cell::new(cell.x + dx, cell.y + dy, cell.z)))
+                    .find(|c| self.world.walkable(*c))
+            });
+            match out {
+                Some(c) => {
+                    let f = &mut self.fighters[i];
+                    (f.x, f.y) = (c.x as f32 + 0.5, c.y as f32 + 0.5);
+                }
+                None => {
+                    let hp = self.fighters[i].hp;
+                    self.hurt(i, hp * 2.0, 0);
+                }
+            }
+        }
+    }
+
+    /// Advance one tick. Call `act` for the fighters due a decision first.
+    pub fn step(&mut self) {
+        self.refresh_paths();
+        for i in 0..self.fighters.len() {
+            let f = &mut self.fighters[i];
+            f.prev = (f.x, f.y);
+            f.moving = false;
+            if !f.alive() {
+                continue;
+            }
+            for c in &mut f.cooldowns {
+                *c = (*c - TICK).max(0.0);
+            }
+            f.attacking = (f.attacking - TICK).max(0.0);
+            f.hurt = (f.hurt - TICK).max(0.0);
+            if let Some(dash) = f.dash {
+                self.dash_step(i, dash);
+                continue;
+            }
+            self.try_move(i);
+            if self.fighters[i].dash.is_some() {
+                continue;
+            }
+            let (dx, dy, floor) = self.heading(i);
+            if let Some(z) = floor {
+                self.fighters[i].z = z;
+                continue;
+            }
+            let length = dx.hypot(dy);
+            if length < 0.02 {
+                continue;
+            }
+            let f = &self.fighters[i];
+            let mut speed = self.defs[f.kind].speed;
+            if f.attacking > 0.0 {
+                speed *= 0.4;
+            }
+            let step = (speed * TICK).min(length);
+            let (nx, ny) = (dx / length, dy / length);
+            if self.slide(i, nx * step, ny * step) && self.fighters[i].prev == (self.fighters[i].x, self.fighters[i].y) {
+                // Head on into a block: try going round it.
+                self.slide(i, -ny * step, nx * step);
+            }
+            let f = &mut self.fighters[i];
+            f.moving = true;
+            if nx.abs() > 0.2 && f.attacking <= 0.0 {
+                f.facing = nx.signum();
+            }
+        }
+        self.separate();
+        self.move_projectiles();
+        self.settle();
+        self.tick += 1;
+    }
+
+    /// True when fighter `i` should choose a new action this tick.
+    pub fn due(&self, i: usize) -> bool {
+        let f = &self.fighters[i];
+        f.alive() && (self.tick + f.id as u64) % DECIDE_TICKS == 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::brain;
+    use crate::fighter::roster;
+    use crate::world::WALL_HP;
+
+    fn run(sim: &mut Sim, seconds: f32) {
+        for _ in 0..(seconds / TICK) as u32 {
+            for i in 0..sim.fighters.len() {
+                if sim.due(i) {
+                    let action = brain::scripted(sim, i);
+                    sim.act(i, action);
+                }
+            }
+            sim.step();
+        }
+    }
+
+    fn duel(a: usize, b: usize, seed: u64) -> Sim {
+        let mut sim = Sim::new(roster(), seed);
+        sim.spawn(a, 0, 10.5, 10.5).unwrap();
+        sim.spawn(b, 1, 24.5, 10.5).unwrap();
+        run(&mut sim, 60.0);
+        sim
+    }
+
+    #[test]
+    fn a_duel_ends_with_one_side_standing() {
+        let sim = duel(0, 0, 1);
+        let sides = sim.sides();
+        assert_eq!(sides[0] + sides[1], 1, "{sides:?}");
+    }
+
+    #[test]
+    fn same_seed_same_fight() {
+        let (a, b) = (duel(2, 5, 7), duel(2, 5, 7));
+        for (x, y) in a.fighters.iter().zip(&b.fighters) {
+            assert_eq!((x.x, x.y, x.hp), (y.x, y.y, y.hp));
+        }
+    }
+
+    #[test]
+    fn healer_restores_an_ally() {
+        let mut sim = Sim::new(roster(), 1);
+        sim.spawn(6, 0, 10.5, 10.5).unwrap();
+        sim.spawn(0, 0, 12.5, 10.5).unwrap();
+        sim.fighters[1].hp = 20.0;
+        run(&mut sim, 3.0);
+        assert!(sim.fighters[1].hp > 20.0);
+        assert!(sim.fighters[0].tally.healed > 0.0);
+    }
+
+    #[test]
+    fn a_wall_stops_an_arrow() {
+        let mut sim = Sim::new(roster(), 1);
+        sim.spawn(2, 0, 5.5, 5.5).unwrap();
+        sim.spawn(0, 1, 11.5, 5.5).unwrap();
+        for y in 0..12 {
+            sim.world.set_wall(Cell::new(8, y, 0), WALL_HP);
+        }
+        let arrow = sim.defs[2].moves[0].clone();
+        sim.shoot(0, (11.5, 5.5), &arrow);
+        for _ in 0..60 {
+            sim.step();
+        }
+        assert_eq!(sim.fighters[1].hp, sim.defs[0].hp);
+        assert!(sim.projectiles.is_empty());
+        assert_eq!(sim.world.wall(Cell::new(8, 5, 0)), WALL_HP);
+    }
+
+    #[test]
+    fn a_bomb_breaks_a_hole() {
+        let mut sim = Sim::new(roster(), 1);
+        for y in 0..12 {
+            sim.world.set_wall(Cell::new(8, y, 0), WALL_HP);
+        }
+        sim.explode((7.5, 5.5, 0), 1.7, 26.0, 12, 0, 0);
+        assert_eq!(sim.world.wall(Cell::new(8, 5, 0)), 0);
+        assert!(sim.events.iter().any(|e| e.kind == EventKind::Break));
+    }
+
+    #[test]
+    fn spawning_rejects_bad_places_and_caps_the_crowd() {
+        let mut sim = Sim::new(roster(), 1);
+        sim.world.set_water(1, 1, true);
+        assert!(sim.spawn(0, 0, 1.5, 1.5).is_none());
+        assert!(sim.spawn(0, 0, -3.0, 1.5).is_none());
+        assert!(sim.spawn(0, 0, f32::NAN, 1.5).is_none());
+        assert!(sim.spawn(99, 0, 2.5, 1.5).is_none());
+        assert!(sim.spawn(0, 9, 2.5, 1.5).is_none());
+        for _ in 0..MAX_FIGHTERS {
+            assert!(sim.spawn(0, 0, 20.5, 20.5).is_some());
+        }
+        assert!(sim.spawn(0, 0, 20.5, 20.5).is_none());
+    }
+
+    /// Run with: cargo test --release bench_ticks -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_ticks() {
+        let mut ticks = 0;
+        let start = std::time::Instant::now();
+        let mut seed = 0;
+        while start.elapsed().as_secs_f32() < 3.0 {
+            let mut sim = Sim::new(roster(), seed);
+            for k in 0..8 {
+                sim.spawn(k, 0, 10.5, 6.5 + k as f32 * 2.0);
+                sim.spawn(k, 1, 30.5, 6.5 + k as f32 * 2.0);
+            }
+            run(&mut sim, 20.0);
+            ticks += sim.tick;
+            seed += 1;
+        }
+        println!("8v8 ticks/second: {:.0}", ticks as f32 / start.elapsed().as_secs_f32());
+    }
+}

@@ -1,0 +1,437 @@
+//! What the player does: tools, modes, commands from the app, and the state sent back.
+
+use serde::Deserialize;
+
+use crate::brain;
+use crate::fx::Effects;
+use crate::maps;
+use crate::render::{Camera, TILT};
+use crate::sim::{Event, Sim, MAX_FIGHTERS, SIDES, TICK};
+use crate::world::{Cell, H, W, WALL_HP};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Sandbox,
+    Team,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tool {
+    #[default]
+    Fighter,
+    Wall,
+    Water,
+    Building,
+    Erase,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
+enum Command {
+    Pointer {
+        phase: Phase,
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        right: bool,
+    },
+    Zoom { delta: f32 },
+    Tool { tool: Tool },
+    Select { kind: usize },
+    Side { side: u8 },
+    Building { index: usize },
+    Pause { on: bool },
+    Mute { on: bool },
+    Speed { value: f32 },
+    Mode { mode: Mode },
+    Map { name: String },
+    Clear,
+    Start,
+}
+
+#[derive(Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    Down,
+    Move,
+    Up,
+}
+
+#[derive(Clone, Copy)]
+enum Drag {
+    /// Using the tool; holds where the last thing was put down.
+    Paint(f32, f32),
+    /// Right button: moving the camera; holds the last pointer position.
+    Pan(f32, f32),
+}
+
+pub struct Game {
+    pub sim: Sim,
+    pub effects: Effects,
+    pub mode: Mode,
+    /// Team battles wait for Start; the sandbox always runs.
+    pub running: bool,
+    pub paused: bool,
+    pub muted: bool,
+    pub speed: f32,
+    pub tool: Tool,
+    pub kind: usize,
+    pub side: u8,
+    pub building: usize,
+    pub map: String,
+    pub winner: Option<u8>,
+    pub view: (u32, u32),
+    pub time: f64,
+    /// How far between the last tick and the next, for drawing.
+    pub blend: f32,
+    center: [f32; 2],
+    zoom: f32,
+    drag: Option<Drag>,
+    accumulator: f32,
+}
+
+const MAX_STEPS_PER_FRAME: u32 = 12;
+
+impl Game {
+    pub fn new(sim: Sim) -> Self {
+        Self {
+            sim,
+            effects: Effects::default(),
+            mode: Mode::Sandbox,
+            running: true,
+            paused: false,
+            muted: false,
+            speed: 1.0,
+            tool: Tool::Fighter,
+            kind: 0,
+            side: 0,
+            building: 0,
+            map: maps::MAPS[0].to_string(),
+            winner: None,
+            view: (960, 540),
+            time: 0.0,
+            blend: 1.0,
+            center: [W as f32 / 2.0, H as f32 / 2.0],
+            zoom: 1.0,
+            drag: None,
+            accumulator: 0.0,
+        }
+    }
+
+    pub fn camera(&self) -> Camera {
+        let (w, h) = (self.view.0 as f32, self.view.1 as f32);
+        let fit = (w / (W as f32 + 2.0)).min(h / (H as f32 * TILT.sin() + 4.0));
+        Camera { center: self.center, zoom: fit.max(0.1) * self.zoom }
+    }
+
+    /// Advance by `dt` seconds of wall-clock time and return what happened.
+    pub fn update(&mut self, dt: f32) -> Vec<Event> {
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        self.time += dt as f64;
+        let mut events = Vec::new();
+        if !self.paused && self.running {
+            self.accumulator += dt * self.speed;
+            let mut steps = 0;
+            while self.accumulator >= TICK && steps < MAX_STEPS_PER_FRAME {
+                self.tick(&mut events);
+                self.accumulator -= TICK;
+                steps += 1;
+            }
+            // Drop time we cannot catch up on.
+            self.accumulator = self.accumulator.min(TICK);
+            self.blend = self.accumulator / TICK;
+        } else {
+            self.blend = 1.0;
+        }
+        if !self.paused {
+            self.effects.update(dt * self.speed);
+        }
+        for e in &events {
+            self.effects.spawn(e);
+        }
+        events
+    }
+
+    fn tick(&mut self, events: &mut Vec<Event>) {
+        let fighting = self.sim.sides().iter().filter(|n| **n > 0).count();
+        for i in 0..self.sim.fighters.len() {
+            if self.sim.due(i) {
+                let action = brain::scripted(&self.sim, i);
+                self.sim.act(i, action);
+            }
+        }
+        self.sim.step();
+        events.append(&mut self.sim.events);
+        self.sim.sweep();
+        let sides = self.sim.sides();
+        if self.mode == Mode::Team && fighting > 1 && sides.iter().filter(|n| **n > 0).count() <= 1 {
+            self.winner = sides.iter().position(|n| *n > 0).map(|s| s as u8);
+            self.running = false;
+        }
+    }
+
+    pub fn command(&mut self, json: &str) -> Result<(), String> {
+        let command: Command = serde_json::from_str(json).map_err(|e| format!("bad command: {e}"))?;
+        match command {
+            Command::Pointer { phase, x, y, right } => self.pointer(phase, x, y, right)?,
+            Command::Zoom { delta } => {
+                if !delta.is_finite() {
+                    return Err("zoom must be a number".into());
+                }
+                self.zoom = (self.zoom * 1.12f32.powf(delta.clamp(-5.0, 5.0))).clamp(0.6, 5.0);
+                if self.zoom <= 1.0 {
+                    self.center = [W as f32 / 2.0, H as f32 / 2.0];
+                }
+            }
+            Command::Tool { tool } => self.tool = tool,
+            Command::Select { kind } => {
+                if kind >= self.sim.defs.len() {
+                    return Err("no such fighter".into());
+                }
+                self.kind = kind;
+                self.tool = Tool::Fighter;
+            }
+            Command::Side { side } => {
+                if side as usize >= SIDES {
+                    return Err("no such side".into());
+                }
+                self.side = side;
+            }
+            Command::Building { index } => {
+                if index >= maps::BUILDINGS.len() {
+                    return Err("no such building".into());
+                }
+                self.building = index;
+                self.tool = Tool::Building;
+            }
+            Command::Pause { on } => self.paused = on,
+            Command::Mute { on } => self.muted = on,
+            Command::Speed { value } => {
+                if !value.is_finite() {
+                    return Err("speed must be a number".into());
+                }
+                self.speed = value.clamp(0.25, 4.0);
+            }
+            Command::Mode { mode } => {
+                self.mode = mode;
+                self.clear();
+            }
+            Command::Map { name } => {
+                self.sim.world = maps::load(&name).ok_or("no such map")?;
+                self.map = name;
+                self.clear();
+            }
+            Command::Clear => self.clear(),
+            Command::Start => {
+                if self.mode == Mode::Team {
+                    if self.sim.sides().iter().filter(|n| **n > 0).count() < 2 {
+                        return Err("put fighters on both halves first".into());
+                    }
+                    self.running = true;
+                    self.winner = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn clear(&mut self) {
+        self.sim.clear();
+        self.effects.clear();
+        self.running = self.mode == Mode::Sandbox;
+        self.winner = None;
+        self.accumulator = 0.0;
+    }
+
+    fn pointer(&mut self, phase: Phase, px: f32, py: f32, right: bool) -> Result<(), String> {
+        if !px.is_finite() || !py.is_finite() {
+            return Err("pointer position must be a number".into());
+        }
+        let camera = self.camera();
+        let [x, y] = camera.ground_at(px, py, self.view.0, self.view.1);
+        match (phase, self.drag) {
+            (Phase::Down, _) if right => self.drag = Some(Drag::Pan(px, py)),
+            (Phase::Down, _) => {
+                self.use_tool(x, y);
+                self.drag = Some(Drag::Paint(x, y));
+            }
+            (Phase::Move, Some(Drag::Paint(lx, ly))) => {
+                let spacing = match self.tool {
+                    Tool::Fighter => 1.0,
+                    Tool::Building => 7.0,
+                    _ => 0.3,
+                };
+                if (x - lx).hypot(y - ly) >= spacing {
+                    self.use_tool(x, y);
+                    self.drag = Some(Drag::Paint(x, y));
+                }
+            }
+            (Phase::Move, Some(Drag::Pan(lx, ly))) => {
+                self.center[0] = (self.center[0] - (px - lx) / camera.zoom).clamp(0.0, W as f32);
+                self.center[1] = (self.center[1] - (py - ly) / (camera.zoom * TILT.sin())).clamp(0.0, H as f32);
+                self.drag = Some(Drag::Pan(px, py));
+            }
+            (Phase::Move, None) => {}
+            (Phase::Up, _) => self.drag = None,
+        }
+        Ok(())
+    }
+
+    fn use_tool(&mut self, x: f32, y: f32) {
+        if !(0.0..W as f32).contains(&x) || !(0.0..H as f32).contains(&y) {
+            return;
+        }
+        let (tx, ty) = (x as i32, y as i32);
+        match self.tool {
+            Tool::Fighter => {
+                // In a team battle the half you click decides the team, and joining stops once it starts.
+                let side = match self.mode {
+                    Mode::Sandbox => self.side,
+                    Mode::Team if self.running => return,
+                    Mode::Team => (x >= W as f32 / 2.0) as u8,
+                };
+                self.winner = None;
+                self.sim.spawn(self.kind, side, x, y);
+            }
+            Tool::Wall => {
+                self.sim.world.set_water(tx, ty, false);
+                self.sim.world.set_wall(Cell::new(tx, ty, 0), WALL_HP);
+            }
+            Tool::Water => {
+                self.sim.world.clear_tile(tx, ty);
+                self.sim.world.set_water(tx, ty, true);
+            }
+            Tool::Building => {
+                let (left, top) = maps::centred(self.building, tx, ty);
+                maps::stamp(&mut self.sim.world, self.building, left, top);
+            }
+            Tool::Erase => {
+                self.sim.fighters.retain(|f| (f.x - x).hypot(f.y - y) > 1.2);
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        self.sim.world.clear_tile(tx + dx, ty + dy);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Everything the app's panels show.
+    pub fn state(&self) -> serde_json::Value {
+        let mut counts = vec![0usize; self.sim.defs.len()];
+        for f in &self.sim.fighters {
+            counts[f.kind] += 1;
+        }
+        let types: Vec<_> = self
+            .sim
+            .defs
+            .iter()
+            .zip(&counts)
+            .map(|(def, count)| serde_json::json!({ "name": def.name, "count": count }))
+            .collect();
+        serde_json::json!({
+            "mode": match self.mode { Mode::Sandbox => "sandbox", Mode::Team => "team" },
+            "running": self.running,
+            "paused": self.paused,
+            "muted": self.muted,
+            "speed": self.speed,
+            "tool": format!("{:?}", self.tool).to_lowercase(),
+            "kind": self.kind,
+            "side": self.side,
+            "building": self.building,
+            "map": self.map,
+            "winner": self.winner,
+            "sides": self.sim.sides(),
+            "full": self.sim.fighters.len() >= MAX_FIGHTERS,
+            "types": types,
+            "maps": maps::MAPS,
+            "buildings": maps::BUILDINGS,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fighter::roster;
+
+    fn game() -> Game {
+        let mut game = Game::new(Sim::new(roster(), 1));
+        game.view = (1000, 800);
+        game
+    }
+
+    fn click(game: &mut Game, x: f32, y: f32) {
+        game.command(&format!(r#"{{"cmd":"pointer","phase":"down","x":{x},"y":{y}}}"#)).unwrap();
+        game.command(&format!(r#"{{"cmd":"pointer","phase":"up","x":{x},"y":{y}}}"#)).unwrap();
+    }
+
+    #[test]
+    fn a_click_in_the_middle_places_a_fighter_there() {
+        let mut game = game();
+        click(&mut game, 500.0, 400.0);
+        let f = &game.sim.fighters[0];
+        assert!((f.x - W as f32 / 2.0).abs() < 0.1 && (f.y - H as f32 / 2.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn bad_commands_are_errors() {
+        let mut game = game();
+        for bad in [
+            "",
+            "{",
+            "{}",
+            r#"{"cmd":"launch"}"#,
+            r#"{"cmd":"zoom"}"#,
+            r#"{"cmd":"zoom","delta":1e999}"#,
+            r#"{"cmd":"select","kind":99}"#,
+            r#"{"cmd":"side","side":-1}"#,
+            r#"{"cmd":"speed","value":null}"#,
+            r#"{"cmd":"map","name":"../etc"}"#,
+            r#"{"cmd":"pointer","phase":"down","x":null,"y":1}"#,
+        ] {
+            assert!(game.command(bad).is_err(), "{bad}");
+        }
+        game.command(r#"{"cmd":"pointer","phase":"down","x":1e30,"y":-1e30}"#).unwrap();
+        assert!(game.sim.fighters.is_empty());
+    }
+
+    #[test]
+    fn team_battles_wait_for_start_and_name_a_winner() {
+        let mut game = game();
+        game.command(r#"{"cmd":"mode","mode":"team"}"#).unwrap();
+        click(&mut game, 400.0, 400.0);
+        assert!(game.command(r#"{"cmd":"start"}"#).is_err(), "one team is not enough");
+        click(&mut game, 600.0, 400.0);
+        game.command(r#"{"cmd":"select","kind":4}"#).unwrap();
+        click(&mut game, 650.0, 400.0);
+        assert_eq!(game.sim.sides(), [1, 2, 0, 0]);
+        let x = game.sim.fighters[0].x;
+        game.update(0.1);
+        assert_eq!(game.sim.fighters[0].x, x);
+        game.command(r#"{"cmd":"start"}"#).unwrap();
+        for _ in 0..2000 {
+            game.update(0.05);
+        }
+        assert_eq!(game.winner, Some(1));
+        assert!(!game.running);
+    }
+
+    #[test]
+    fn erase_and_clear_remove_things() {
+        let mut game = game();
+        click(&mut game, 500.0, 400.0);
+        game.command(r#"{"cmd":"tool","tool":"erase"}"#).unwrap();
+        click(&mut game, 500.0, 400.0);
+        assert!(game.sim.fighters.is_empty());
+        game.command(r#"{"cmd":"tool","tool":"wall"}"#).unwrap();
+        click(&mut game, 500.0, 400.0);
+        assert_eq!(game.sim.world.wall(Cell::new(24, 16, 0)), WALL_HP);
+        game.command(r#"{"cmd":"map","name":"Open field"}"#).unwrap();
+        assert_eq!(game.sim.world.wall(Cell::new(24, 16, 0)), 0);
+        assert_eq!(game.state()["types"].as_array().unwrap().len(), 8);
+    }
+}

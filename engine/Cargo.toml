@@ -13,6 +13,10 @@ crate-type = ["cdylib", "rlib"]
 wgpu = "31"
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.18"
+rodio = { version = "0.23", default-features = false, features = ["playback", "wav"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -1,0 +1,90 @@
+{
+  "name": "hurt",
+  "seed": 0,
+  "sample_rate": 44100,
+  "layers": [
+    {
+      "id": "body",
+      "source": {
+        "type": "osc",
+        "wave": "square",
+        "duty": 0.25,
+        "duty_end": null
+      },
+      "pitch": {
+        "start_hz": 520.0,
+        "end_hz": 140.0,
+        "curve": "exp",
+        "slide_ms": 150.0,
+        "step_at_ms": 80.0,
+        "vibrato_cents": 0.0,
+        "vibrato_hz": 6.0,
+        "arpeggio_semitones": [],
+        "arpeggio_hz": 30.0
+      },
+      "amp": {
+        "attack_ms": 1.0,
+        "hold_ms": 0.0,
+        "decay_ms": 130.0,
+        "sustain": 0.0,
+        "sustain_ms": 0.0,
+        "release_ms": 40.0,
+        "punch": 0.2,
+        "retrigger_hz": 0.0,
+        "curve": "exp"
+      },
+      "filter": null,
+      "fx": [
+        {
+          "type": "bitcrush",
+          "bits": 6.0,
+          "rate_hz": 11025.0
+        }
+      ],
+      "gain_db": 0.0,
+      "start_ms": 0.0
+    },
+    {
+      "id": "grit",
+      "source": {
+        "type": "noise",
+        "color": "white",
+        "bit_rate_hz": 8000.0,
+        "bit_rate_end_hz": null
+      },
+      "pitch": null,
+      "amp": {
+        "attack_ms": 0.0,
+        "hold_ms": 0.0,
+        "decay_ms": 80.0,
+        "sustain": 0.0,
+        "sustain_ms": 0.0,
+        "release_ms": 20.0,
+        "punch": 0.0,
+        "retrigger_hz": 0.0,
+        "curve": "exp"
+      },
+      "filter": {
+        "type": "bandpass",
+        "cutoff_hz": 1200.0,
+        "end_cutoff_hz": null,
+        "q": 1.5
+      },
+      "fx": [],
+      "gain_db": -10.0,
+      "start_ms": 0.0
+    }
+  ],
+  "master": {
+    "fx": [],
+    "target_lufs": -16.0,
+    "true_peak_dbtp": -1.0,
+    "tail_ms": 0.0
+  },
+  "variation": {
+    "pitch_cents": 50.0,
+    "filter_cents": 0.0,
+    "timing_ms": 0.0,
+    "gain_db": 1.0
+  }
+}

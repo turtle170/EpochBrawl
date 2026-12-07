@@ -1,0 +1,97 @@
+{
+  "name": "hit",
+  "seed": 0,
+  "sample_rate": 44100,
+  "layers": [
+    {
+      "id": "transient",
+      "source": {
+        "type": "noise",
+        "color": "white",
+        "bit_rate_hz": 8000.0,
+        "bit_rate_end_hz": null
+      },
+      "pitch": null,
+      "amp": {
+        "attack_ms": 0.0,
+        "hold_ms": 0.0,
+        "decay_ms": 70.0,
+        "sustain": 0.0,
+        "sustain_ms": 0.0,
+        "release_ms": 10.0,
+        "punch": 0.0,
+        "retrigger_hz": 0.0,
+        "curve": "exp"
+      },
+      "filter": {
+        "type": "lowpass",
+        "cutoff_hz": 5000.0,
+        "end_cutoff_hz": 600.0,
+        "q": 1.0
+      },
+      "fx": [],
+      "gain_db": -4.0,
+      "start_ms": 0.0
+    },
+    {
+      "id": "body",
+      "source": {
+        "type": "osc",
+        "wave": "sine",
+        "duty": 0.5,
+        "duty_end": null
+      },
+      "pitch": {
+        "start_hz": 190.0,
+        "end_hz": 55.0,
+        "curve": "exp",
+        "slide_ms": 120.0,
+        "step_at_ms": 80.0,
+        "vibrato_cents": 0.0,
+        "vibrato_hz": 6.0,
+        "arpeggio_semitones": [],
+        "arpeggio_hz": 30.0
+      },
+      "amp": {
+        "attack_ms": 1.0,
+        "hold_ms": 0.0,
+        "decay_ms": 220.0,
+        "sustain": 0.0,
+        "sustain_ms": 0.0,
+        "release_ms": 30.0,
+        "punch": 0.6,
+        "retrigger_hz": 0.0,
+        "curve": "exp"
+      },
+      "filter": null,
+      "fx": [
+        {
+          "type": "distortion",
+          "drive_db": 10.0
+        }
+      ],
+      "gain_db": 0.0,
+      "start_ms": 0.0
+    }
+  ],
+  "master": {
+    "fx": [
+      {
+        "type": "compressor",
+        "threshold_db": -12.0,
+        "ratio": 4.0,
+        "attack_ms": 1.0,
+        "release_ms": 60.0
+      }
+    ],
+    "target_lufs": -14.0,
+    "true_peak_dbtp": -1.0,
+    "tail_ms": 0.0
+  },
+  "variation": {
+    "pitch_cents": 50.0,
+    "filter_cents": 0.0,
+    "timing_ms": 0.0,
+    "gain_db": 1.0
+  }
+}

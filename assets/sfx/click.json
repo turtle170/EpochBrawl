@@ -1,0 +1,61 @@
+{
+  "name": "ui_click",
+  "seed": 0,
+  "sample_rate": 44100,
+  "layers": [
+    {
+      "id": "tick",
+      "source": {
+        "type": "fm",
+        "carrier_ratio": 1.0,
+        "mod_ratio": 3.5,
+        "index": 3.0,
+        "index_end": 0.1,
+        "index_curve": "exp"
+      },
+      "pitch": {
+        "start_hz": 1800.0,
+        "end_hz": null,
+        "curve": "exp",
+        "slide_ms": null,
+        "step_at_ms": 80.0,
+        "vibrato_cents": 0.0,
+        "vibrato_hz": 6.0,
+        "arpeggio_semitones": [],
+        "arpeggio_hz": 30.0
+      },
+      "amp": {
+        "attack_ms": 0.5,
+        "hold_ms": 0.0,
+        "decay_ms": 45.0,
+        "sustain": 0.0,
+        "sustain_ms": 0.0,
+        "release_ms": 10.0,
+        "punch": 0.0,
+        "retrigger_hz": 0.0,
+        "curve": "exp"
+      },
+      "filter": {
+        "type": "highpass",
+        "cutoff_hz": 400.0,
+        "end_cutoff_hz": null,
+        "q": 0.7
+      },
+      "fx": [],
+      "gain_db": 0.0,
+      "start_ms": 0.0
+    }
+  ],
+  "master": {
+    "fx": [],
+    "target_lufs": -20.0,
+    "true_peak_dbtp": -1.0,
+    "tail_ms": 0.0
+  },
+  "variation": {
+    "pitch_cents": 50.0,
+    "filter_cents": 0.0,
+    "timing_ms": 0.0,
+    "gain_db": 1.0
+  }
+}

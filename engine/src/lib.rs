@@ -1,10 +1,21 @@
+pub mod audio;
+pub mod brain;
 pub mod ffi;
+pub mod fighter;
+pub mod fx;
+pub mod game;
+pub mod maps;
 pub mod render;
 #[cfg(target_os = "macos")]
 pub mod share_mac;
+pub mod sim;
+pub mod view;
+pub mod world;
 
 use ffi::SharedFrame;
-use render::{Camera, Inst, Renderer, Scene};
+use game::Game;
+use render::{Camera, Renderer, Scene};
+use sim::Sim;
 
 const BUFFERS: usize = 2;
 
@@ -12,7 +23,10 @@ pub struct Engine {
     renderer: Renderer,
     width: u32,
     height: u32,
-    time: f32,
+    game: Game,
+    audio: audio::Audio,
+    atlas: view::Atlas,
+    uploaded: u32,
     #[cfg(target_os = "macos")]
     targets: Vec<share_mac::SharedTarget>,
     next: usize,
@@ -27,7 +41,10 @@ impl Engine {
             renderer: Renderer::new()?,
             width: 960,
             height: 540,
-            time: 0.0,
+            game: Game::new(Sim::new(fighter::roster(), seed())),
+            audio: audio::Audio::default(),
+            atlas: view::Atlas::built_in(),
+            uploaded: 0,
             #[cfg(target_os = "macos")]
             targets: Vec::new(),
             next: 0,
@@ -41,6 +58,7 @@ impl Engine {
         let (width, height) = (width.clamp(1, 8192), height.clamp(1, 8192));
         if (width, height) != (self.width, self.height) {
             (self.width, self.height) = (width, height);
+            self.game.view = (width, height);
             #[cfg(target_os = "macos")]
             self.targets.clear();
         }
@@ -48,20 +66,17 @@ impl Engine {
     }
 
     fn step(&mut self, dt: f32) -> (Camera, Scene) {
-        self.time += dt.clamp(0.0, 0.1);
-        let mut scene = Scene::default();
-        for x in 0..12 {
-            for y in 0..8 {
-                let wave = ((x as f32 + self.time * 3.0).sin() + (y as f32 + self.time * 2.0).cos()) * 0.3;
-                scene.blocks.push(Inst {
-                    pos: [x as f32, y as f32, 0.0],
-                    size: [0.95, 0.95, 1.0 + wave],
-                    color: [0.3, 0.5 + wave * 0.4, 0.4, 1.0],
-                    uv: [0.0; 4],
-                });
+        let events = self.game.update(dt);
+        if !self.game.muted {
+            for e in &events {
+                self.audio.play(e.kind, self.game.time);
             }
         }
-        (Camera { center: [6.0, 4.0], zoom: self.height as f32 / 12.0 }, scene)
+        if self.uploaded != self.atlas.version {
+            self.renderer.set_atlas(&self.atlas.rgba, self.atlas.width, self.atlas.height);
+            self.uploaded = self.atlas.version;
+        }
+        (self.game.camera(), view::scene(&self.game, &self.atlas))
     }
 
     #[cfg(target_os = "macos")]
@@ -105,13 +120,18 @@ impl Engine {
         self.renderer.draw_to_bytes(self.width, self.height, camera, &scene, out)
     }
 
-    pub fn command(&mut self, _json: &str) -> Result<(), String> {
-        Ok(())
+    pub fn command(&mut self, json: &str) -> Result<(), String> {
+        self.game.command(json)
     }
 
     pub fn state(&mut self) -> Result<String, String> {
-        Ok("{}".into())
+        Ok(self.game.state().to_string())
     }
+}
+
+/// Only used to vary battles from run to run.
+fn seed() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
 }
 
 #[cfg(test)]
@@ -140,5 +160,42 @@ mod tests {
         let c = engine.frame_shared(0.016).unwrap();
         assert_eq!((c.width, c.height), (1, 1));
         assert!(c.generation > b.generation);
+    }
+}
+
+#[cfg(test)]
+mod snapshot {
+    use super::*;
+
+    /// Draw a village battle to a PNG for a visual check:
+    /// EB_SNAPSHOT=/path/out.png cargo test snapshot -- --ignored
+    #[test]
+    #[ignore]
+    fn village_battle() {
+        let path = std::env::var("EB_SNAPSHOT").expect("set EB_SNAPSHOT to the output file");
+        let (w, h) = (1280u32, 800u32);
+        let mut engine = Engine::new().unwrap();
+        engine.resize(w, h).unwrap();
+        engine.command(r#"{"cmd":"mute","on":true}"#).unwrap();
+        engine.command(r#"{"cmd":"map","name":"Village"}"#).unwrap();
+        for k in 0..8 {
+            for n in 0..3 {
+                engine.game.sim.spawn(k, 0, 3.5 + n as f32 * 1.4, 8.5 + k as f32 * 2.0);
+                engine.game.sim.spawn(k, 1, 44.5 - n as f32 * 1.4, 8.5 + k as f32 * 2.0);
+            }
+        }
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        let seconds: f32 = std::env::var("EB_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(5.0);
+        for _ in 0..(seconds * 30.0) as u32 {
+            engine.game.update(1.0 / 30.0);
+        }
+        engine.frame_bgra(1.0 / 60.0, &mut pixels).unwrap();
+        for p in pixels.chunks_mut(4) {
+            p.swap(0, 2);
+        }
+        let mut encoder = png::Encoder::new(std::fs::File::create(path).unwrap(), w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+        println!("sides left: {:?}", engine.game.sim.sides());
     }
 }

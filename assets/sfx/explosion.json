@@ -1,0 +1,133 @@
+{
+  "name": "explosion",
+  "seed": 0,
+  "sample_rate": 44100,
+  "layers": [
+    {
+      "id": "sub",
+      "source": {
+        "type": "osc",
+        "wave": "sine",
+        "duty": 0.5,
+        "duty_end": null
+      },
+      "pitch": {
+        "start_hz": 90.0,
+        "end_hz": 28.0,
+        "curve": "exp",
+        "slide_ms": 500.0,
+        "step_at_ms": 80.0,
+        "vibrato_cents": 0.0,
+        "vibrato_hz": 6.0,
+        "arpeggio_semitones": [],
+        "arpeggio_hz": 30.0
+      },
+      "amp": {
+        "attack_ms": 3.0,
+        "hold_ms": 0.0,
+        "decay_ms": 650.0,
+        "sustain": 0.0,
+        "sustain_ms": 0.0,
+        "release_ms": 100.0,
+        "punch": 0.5,
+        "retrigger_hz": 0.0,
+        "curve": "exp"
+      },
+      "filter": null,
+      "fx": [],
+      "gain_db": -2.0,
+      "start_ms": 0.0
+    },
+    {
+      "id": "blast",
+      "source": {
+        "type": "noise",
+        "color": "brown",
+        "bit_rate_hz": 8000.0,
+        "bit_rate_end_hz": null
+      },
+      "pitch": null,
+      "amp": {
+        "attack_ms": 5.0,
+        "hold_ms": 40.0,
+        "decay_ms": 900.0,
+        "sustain": 0.0,
+        "sustain_ms": 0.0,
+        "release_ms": 250.0,
+        "punch": 0.0,
+        "retrigger_hz": 0.0,
+        "curve": "exp"
+      },
+      "filter": {
+        "type": "lowpass",
+        "cutoff_hz": 3500.0,
+        "end_cutoff_hz": 180.0,
+        "q": 1.1
+      },
+      "fx": [
+        {
+          "type": "distortion",
+          "drive_db": 14.0
+        }
+      ],
+      "gain_db": 0.0,
+      "start_ms": 0.0
+    },
+    {
+      "id": "crackle",
+      "source": {
+        "type": "noise",
+        "color": "bit",
+        "bit_rate_hz": 6000.0,
+        "bit_rate_end_hz": 500.0
+      },
+      "pitch": null,
+      "amp": {
+        "attack_ms": 10.0,
+        "hold_ms": 0.0,
+        "decay_ms": 450.0,
+        "sustain": 0.0,
+        "sustain_ms": 0.0,
+        "release_ms": 100.0,
+        "punch": 0.0,
+        "retrigger_hz": 0.0,
+        "curve": "exp"
+      },
+      "filter": {
+        "type": "highpass",
+        "cutoff_hz": 800.0,
+        "end_cutoff_hz": null,
+        "q": 0.7
+      },
+      "fx": [],
+      "gain_db": -10.0,
+      "start_ms": 20.0
+    }
+  ],
+  "master": {
+    "fx": [
+      {
+        "type": "compressor",
+        "threshold_db": -14.0,
+        "ratio": 4.0,
+        "attack_ms": 5.0,
+        "release_ms": 120.0
+      },
+      {
+        "type": "reverb",
+        "room": 0.5,
+        "damping": 0.6,
+        "wet": 0.2
+      }
+    ],
+    "target_lufs": -14.0,
+    "true_peak_dbtp": -1.0,
+    "tail_ms": 400.0
+  },
+  "variation": {
+    "pitch_cents": 50.0,
+    "filter_cents": 0.0,
+    "timing_ms": 0.0,
+    "gain_db": 1.0
+  }
+}
