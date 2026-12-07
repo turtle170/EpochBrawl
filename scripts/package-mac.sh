@@ -13,6 +13,9 @@ esac
 export DOTNET_CLI_TELEMETRY_OPTOUT=1 AVALONIA_TELEMETRY_OPTOUT=1
 # Keep local folder names out of the binary.
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$PWD=/src --remap-path-prefix=$HOME=/home"
+# The same for C++ (Luau), which records source paths on its own.
+export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$PWD=/src -ffile-prefix-map=$HOME=/home"
+export CXXFLAGS="${CXXFLAGS:-} -ffile-prefix-map=$PWD=/src -ffile-prefix-map=$HOME=/home"
 
 cargo build --release --target "$target"
 publish="target/publish-$rid"
@@ -40,5 +43,13 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
+# The library's recorded name would otherwise be its build folder.
+install_name_tool -id @rpath/libepoch_engine.dylib "$app/Contents/MacOS/libepoch_engine.dylib"
+# Never ship a build that mentions the home folder it was made in.
+if grep -rqaF "$HOME" "$app"; then
+  echo "error: the build contains local paths:" >&2
+  grep -rlaF "$HOME" "$app" >&2
+  exit 1
+fi
 codesign --force --deep --sign - "$app"
 echo "built $app"
