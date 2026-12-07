@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline'">
+<title>EpochBrawl</title>
+<style>
+  body { margin: 0; background: #1b1d2a; color: #eee; font: 14px system-ui, sans-serif; }
+  nav { display: flex; flex-wrap: wrap; gap: 8px; padding: 8px; align-items: center; }
+  select, button { font: inherit; padding: 4px 8px; }
+  img { display: block; max-width: 100%; max-height: calc(100vh - 60px); margin: 0 auto; touch-action: none; user-select: none; }
+</style>
+</head>
+<body>
+<nav>
+  <label>Fighter <select id="kind"></select></label>
+  <label>Side <select id="side"><option value="0">Red</option><option value="1">Blue</option><option value="2">Yellow</option><option value="3">Green</option></select></label>
+  <label>Tool <select id="tool"><option value="fighter">Place fighters</option><option value="wall">Walls</option><option value="water">Water</option><option value="erase">Erase</option></select></label>
+  <label>Building <select id="building"><option value="">none</option></select></label>
+  <label>Map <select id="map"></select></label>
+  <label>Mode <select id="mode"><option value="sandbox">Sandbox</option><option value="team">Team battle</option></select></label>
+  <button id="start">Start</button>
+  <button id="pause">Pause</button>
+  <button id="clear">Clear</button>
+  <span id="status" role="status"></span>
+</nav>
+<img id="view" alt="The EpochBrawl battlefield" draggable="false">
+<script>
+const token = new URLSearchParams(location.search).get('t');
+const $ = id => document.getElementById(id);
+const view = $('view');
+view.src = '/stream?t=' + token;
+let queue = Promise.resolve(), paused = false, down = false, sent = 0;
+
+// One at a time, so a button release never overtakes its press.
+function send(command) {
+  queue = queue.then(() => fetch('/command?t=' + token, { method: 'POST', body: JSON.stringify(command) }))
+    .catch(() => { $('status').textContent = 'The game is not answering.'; });
+}
+
+function pointer(e, phase) {
+  const box = view.getBoundingClientRect();
+  send({ cmd: 'pointer', phase,
+    x: (e.clientX - box.left) * view.naturalWidth / box.width,
+    y: (e.clientY - box.top) * view.naturalHeight / box.height,
+    right: e.button === 2 || (e.buttons & 2) !== 0 });
+}
+view.addEventListener('pointerdown', e => { down = true; view.setPointerCapture(e.pointerId); pointer(e, 'down'); });
+view.addEventListener('pointermove', e => { if (down && e.timeStamp - sent > 40) { sent = e.timeStamp; pointer(e, 'move'); } });
+view.addEventListener('pointerup', e => { down = false; pointer(e, 'up'); });
+view.addEventListener('contextmenu', e => e.preventDefault());
+view.addEventListener('wheel', e => { e.preventDefault(); send({ cmd: 'zoom', delta: -Math.sign(e.deltaY) }); }, { passive: false });
+
+$('kind').onchange = e => send({ cmd: 'select', kind: Number(e.target.value) });
+$('side').onchange = e => send({ cmd: 'side', side: Number(e.target.value) });
+$('tool').onchange = e => send({ cmd: 'tool', tool: e.target.value });
+$('building').onchange = e => { if (e.target.value !== '') send({ cmd: 'building', index: Number(e.target.value) }); };
+$('map').onchange = e => send({ cmd: 'map', name: e.target.value });
+$('mode').onchange = e => send({ cmd: 'mode', mode: e.target.value });
+$('start').onclick = () => send({ cmd: 'start' });
+$('pause').onclick = () => send({ cmd: 'pause', on: !paused });
+$('clear').onclick = () => send({ cmd: 'clear' });
+
+function fill(select, names, first) {
+  if (select.options.length === names.length + first) return;
+  while (select.options.length > first) select.remove(first);
+  names.forEach((name, i) => select.add(new Option(name, first ? i : select.id === 'map' ? name : i)));
+}
+
+async function refresh() {
+  try {
+    const s = await (await fetch('/state?t=' + token)).json();
+    if (!s.types) return;
+    fill($('kind'), s.types.map(t => t.name), 0);
+    fill($('map'), s.maps, 0);
+    fill($('building'), s.buildings, 1);
+    paused = s.paused;
+    $('pause').textContent = paused ? 'Resume' : 'Pause';
+    for (const [id, value] of [['kind', s.kind], ['side', s.side], ['map', s.map], ['mode', s.mode]])
+      if (document.activeElement !== $(id)) $(id).value = value;
+    if (document.activeElement !== $('tool') && s.tool !== 'building') $('tool').value = s.tool;
+    if (s.tool !== 'building') $('building').value = '';
+    $('status').textContent = '';
+  } catch {
+    $('status').textContent = 'The game is not answering.';
+  }
+}
+setInterval(refresh, 700);
+</script>
+</body>
+</html>

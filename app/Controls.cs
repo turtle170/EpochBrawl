@@ -253,6 +253,9 @@ internal sealed class TopBar : Border
     private readonly Button _start;
     private readonly Button _pause;
     private readonly Button _mute;
+    private readonly CheckBox _browser = new() { Content = "Browser play", VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button _open;
+    private string _url = "";
     private readonly TextBlock _status = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0) };
     private bool _updating;
     private bool _paused;
@@ -282,12 +285,30 @@ internal sealed class TopBar : Border
         _mute = Ui.Button("Sound on", () => _link.Send("mute", ("on", !_muted)));
         var clear = Ui.Button("Clear", () => _link.Send("clear"), "Remove every fighter");
 
+        ToolTip.SetTip(_browser, "Play from a web browser on this computer. Off unless you tick it.");
+        _browser.IsCheckedChanged += (_, _) =>
+        {
+            if (!_updating) _link.Send("browser", ("on", _browser.IsChecked == true));
+        };
+        _open = Ui.Button("Open", OpenBrowser, "Open the game's private link in your browser");
+
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-        row.Children.AddRange([_mode, _map, _start, _pause, _speed, _mute, clear, _status]);
+        row.Children.AddRange([_mode, _map, _start, _pause, _speed, _mute, clear, _browser, _open, _status]);
         Child = row;
     }
 
-    public StackPanel Row => (StackPanel)Child!;
+    private async void OpenBrowser()
+    {
+        try
+        {
+            if (_url.Length > 0 && TopLevel.GetTopLevel(this) is { } top)
+                await top.Launcher.LaunchUriAsync(new Uri(_url));
+        }
+        catch (Exception ex)
+        {
+            _link.Fail(ex.Message);
+        }
+    }
 
     public void TogglePause() => _link.Send("pause", ("on", !_paused));
 
@@ -299,6 +320,9 @@ internal sealed class TopBar : Border
         _mode.SelectedIndex = state.Text("mode") == "team" ? 1 : 0;
         _map.SelectedItem = state.Text("map");
         _speed.SelectedIndex = Array.IndexOf(Speeds, state.GetProperty("speed").GetDouble());
+        _url = state.GetProperty("browser").GetString() ?? "";
+        _browser.IsChecked = _url.Length > 0;
+        _open.IsVisible = _url.Length > 0;
         _updating = false;
 
         _paused = state.GetProperty("paused").GetBoolean();

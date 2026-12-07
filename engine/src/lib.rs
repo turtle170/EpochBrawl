@@ -14,6 +14,7 @@ pub mod share_mac;
 pub mod sim;
 pub mod train;
 pub mod view;
+pub mod web;
 pub mod world;
 
 use std::sync::Arc;
@@ -38,6 +39,9 @@ pub struct Engine {
     /// Sprite rows of player characters, in the order they follow the built-in fighters.
     custom: Vec<Vec<u8>>,
     data: Option<std::path::PathBuf>,
+    /// Open only while the player has browser play switched on.
+    web: Option<web::Web>,
+    web_sent: f64,
     hub: Arc<Hub>,
     arena_sent: f64,
     #[cfg(target_os = "macos")]
@@ -81,6 +85,8 @@ impl Engine {
             uploaded: 0,
             custom: Vec::new(),
             data: dir,
+            web: None,
+            web_sent: 0.0,
             #[cfg(target_os = "macos")]
             targets: Vec::new(),
             #[cfg(target_os = "macos")]
@@ -125,7 +131,26 @@ impl Engine {
             self.renderer.set_atlas(&self.atlas.rgba, self.atlas.width, self.atlas.height);
             self.uploaded = self.atlas.version;
         }
-        (self.game.camera(), view::scene(&self.game, &self.atlas))
+        let (camera, scene) = (self.game.camera(), view::scene(&self.game, &self.atlas));
+        self.serve_browser(camera, &scene);
+        (camera, scene)
+    }
+
+    /// Apply what a browser sent, and give it the picture about 20 times a second.
+    fn serve_browser(&mut self, camera: Camera, scene: &Scene) {
+        let Some(web) = &self.web else { return };
+        for command in web.commands() {
+            // A refused click is not the desktop player's error.
+            let _ = self.game.command(&command);
+        }
+        if !web.watched() || self.game.time - self.web_sent < 0.05 {
+            return;
+        }
+        self.web_sent = self.game.time;
+        let mut pixels = vec![0; self.width as usize * self.height as usize * 4];
+        if self.renderer.draw_to_bytes(self.width, self.height, camera, scene, &mut pixels).is_ok() {
+            web.publish(pixels, self.width, self.height, self.game.state().to_string());
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -173,6 +198,15 @@ impl Engine {
         let value: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("bad command: {e}"))?;
         let path = || value["path"].as_str().map(std::path::PathBuf::from).ok_or_else(|| "a folder is needed".to_string());
         match value["cmd"].as_str() {
+            Some("browser") => {
+                let on = value["on"].as_bool().ok_or("on or off?")?;
+                if !on {
+                    self.web = None;
+                } else if self.web.is_none() {
+                    self.web = Some(web::Web::start()?);
+                }
+                Ok(())
+            }
             Some("import") => self.import(&path()?),
             Some("example") => package::write_example(&path()?).map(drop),
             Some("remove_character") => self.remove_character(value["kind"].as_u64().ok_or("which character?")? as usize),
@@ -247,7 +281,9 @@ impl Engine {
     }
 
     pub fn state(&mut self) -> Result<String, String> {
-        Ok(self.game.state().to_string())
+        let mut state = self.game.state();
+        state["browser"] = self.web.as_ref().map(|w| w.url.clone()).into();
+        Ok(state.to_string())
     }
 }
 
