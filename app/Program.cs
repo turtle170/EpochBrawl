@@ -27,6 +27,24 @@ internal sealed class App : Application
     {
         Name = "EpochBrawl";
         Styles.Add(new FluentTheme());
+        // Without a menu of its own, macOS shows "About Avalonia".
+        var about = new NativeMenuItem("About EpochBrawl");
+        about.Click += (_, _) => new Window
+        {
+            Title = "About EpochBrawl",
+            Width = 420,
+            Height = 130,
+            CanResize = false,
+            Content = new TextBlock
+            {
+                Text = "Code: Apache-2.0. Assets: all rights reserved.\nWhat you create is yours.",
+                TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+                Margin = new Thickness(24),
+            },
+        }.Show();
+        var menu = new NativeMenu();
+        menu.Add(about);
+        NativeMenu.SetMenu(this, menu);
     }
 
     public override void OnFrameworkInitializationCompleted()
