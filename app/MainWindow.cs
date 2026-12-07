@@ -12,6 +12,7 @@ internal sealed class MainWindow : Window
     private readonly EngineLink _link;
     private readonly Palette _palette;
     private readonly TopBar _top;
+    private readonly LearningPanel _learning;
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(200) };
 
     public MainWindow(Native.Engine engine)
@@ -19,18 +20,21 @@ internal sealed class MainWindow : Window
         Title = "EpochBrawl";
         Width = 1360;
         Height = 860;
-        MinWidth = 900;
+        MinWidth = 960;
         MinHeight = 560;
         _link = new EngineLink(engine);
         View = new GameView(engine);
         _palette = new Palette(_link);
         _top = new TopBar(_link);
+        _learning = new LearningPanel(_link);
 
         var dock = new DockPanel();
         DockPanel.SetDock(_top, Dock.Top);
         DockPanel.SetDock(_palette, Dock.Left);
+        DockPanel.SetDock(_learning, Dock.Right);
         dock.Children.Add(_top);
         dock.Children.Add(_palette);
+        dock.Children.Add(_learning);
         dock.Children.Add(View);
         Content = dock;
 
@@ -47,6 +51,7 @@ internal sealed class MainWindow : Window
         using var state = JsonDocument.Parse(json);
         _palette.Update(state.RootElement);
         _top.Update(state.RootElement);
+        _learning.Update(state.RootElement);
     }
 
     protected override void OnKeyDown(KeyEventArgs e)

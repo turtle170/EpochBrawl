@@ -52,7 +52,7 @@ unsafe fn copy_out(text: &str, out: *mut u8, len: usize) -> i32 {
 /// Returns null when the engine cannot start.
 #[no_mangle]
 pub extern "C" fn eb_create() -> *mut Engine {
-    match catch_unwind(Engine::new) {
+    match catch_unwind(Engine::for_app) {
         Ok(Ok(engine)) => Box::into_raw(Box::new(engine)),
         Ok(Err(message)) => {
             eprintln!("EpochBrawl engine failed to start: {message}");

@@ -202,3 +202,9 @@ One design, built in order. Each stage ends with something that runs. Each gets 
 1. Is there a Windows machine to test on?
 2. Where will releases be hosted, with an account that keeps the owner anonymous?
 3. May the name "EpochBrawl" be searched on the web for clashes?
+
+## Learning as built
+
+- [Call] The fight on screen does not add experience. Practice fights in the background do the learning, and they favour the player's map and fighter types.
+- [Call] Choices on screen are sharpened (less random than during practice).
+- [Open] In a 4 minute run, ranged fighters beat the scripted opponent; swordsman, cavalry and healer did not yet.

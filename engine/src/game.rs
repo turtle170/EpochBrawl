@@ -1,10 +1,14 @@
 //! What the player does: tools, modes, commands from the app, and the state sent back.
 
+use std::sync::Arc;
+
 use serde::Deserialize;
 
-use crate::brain;
+use crate::brain::{self, OBS};
 use crate::fx::Effects;
 use crate::maps;
+use crate::ppo::Net;
+use crate::train::{self, Hub, Settings};
 use crate::render::{Camera, TILT};
 use crate::sim::{Event, Sim, MAX_FIGHTERS, SIDES, TICK};
 use crate::world::{Cell, H, W, WALL_HP};
@@ -50,6 +54,17 @@ enum Command {
     Map { name: String },
     Clear,
     Start,
+    Training { on: bool },
+    Threads { count: u64 },
+    /// Any subset of the learning settings.
+    Tune { settings: serde_json::Map<String, serde_json::Value> },
+    TuneDefaults,
+    /// "reset", "save" or "restore"; without a kind it applies to all.
+    Brain {
+        action: String,
+        #[serde(default)]
+        kind: Option<usize>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Deserialize)]
@@ -70,6 +85,8 @@ enum Drag {
 
 pub struct Game {
     pub sim: Sim,
+    /// Learned brains. Without them the scripted brain plays.
+    pub hub: Option<Arc<Hub>>,
     pub effects: Effects,
     pub mode: Mode,
     /// Team battles wait for Start; the sandbox always runs.
@@ -99,6 +116,7 @@ impl Game {
     pub fn new(sim: Sim) -> Self {
         Self {
             sim,
+            hub: None,
             effects: Effects::default(),
             mode: Mode::Sandbox,
             running: true,
@@ -134,9 +152,10 @@ impl Game {
         let mut events = Vec::new();
         if !self.paused && self.running {
             self.accumulator += dt * self.speed;
+            let nets: Vec<Arc<Net>> = self.hub.as_ref().map_or_else(Vec::new, |h| h.kinds().iter().map(|k| k.net()).collect());
             let mut steps = 0;
             while self.accumulator >= TICK && steps < MAX_STEPS_PER_FRAME {
-                self.tick(&mut events);
+                self.tick(&mut events, &nets);
                 self.accumulator -= TICK;
                 steps += 1;
             }
@@ -155,11 +174,18 @@ impl Game {
         events
     }
 
-    fn tick(&mut self, events: &mut Vec<Event>) {
+    fn tick(&mut self, events: &mut Vec<Event>, nets: &[Arc<Net>]) {
         let fighting = self.sim.sides().iter().filter(|n| **n > 0).count();
         for i in 0..self.sim.fighters.len() {
             if self.sim.due(i) {
-                let action = brain::scripted(&self.sim, i);
+                let action = match nets.get(self.sim.fighters[i].kind) {
+                    Some(net) => {
+                        let mut obs = [0.0; OBS];
+                        let mask = brain::observe(&self.sim, i, &mut obs);
+                        net.play(&obs, mask, &mut self.sim.rng)
+                    }
+                    None => brain::scripted(&self.sim, i),
+                };
                 self.sim.act(i, action);
             }
         }
@@ -225,6 +251,19 @@ impl Game {
                 self.clear();
             }
             Command::Clear => self.clear(),
+            Command::Training { on } => self.hub()?.training.store(on, std::sync::atomic::Ordering::Relaxed),
+            Command::Threads { count } => self.hub()?.set_threads(count),
+            Command::Tune { settings } => {
+                let hub = self.hub()?;
+                let mut merged = serde_json::to_value(hub.settings()).map_err(|e| e.to_string())?;
+                for (key, value) in settings {
+                    merged[key] = value;
+                }
+                let new: Settings = serde_json::from_value(merged).map_err(|e| format!("bad setting: {e}"))?;
+                hub.set_settings(new);
+            }
+            Command::TuneDefaults => self.hub()?.set_settings(Settings::default()),
+            Command::Brain { action, kind } => self.hub()?.brain_action(&action, kind)?,
             Command::Start => {
                 if self.mode == Mode::Team {
                     if self.sim.sides().iter().filter(|n| **n > 0).count() < 2 {
@@ -236,6 +275,18 @@ impl Game {
             }
         }
         Ok(())
+    }
+
+    fn hub(&self) -> Result<&Arc<Hub>, String> {
+        self.hub.as_ref().ok_or_else(|| "learning is not available".to_string())
+    }
+
+    /// Which types are on the field, for practice to focus on.
+    pub fn present(&self) -> Vec<usize> {
+        let mut kinds: Vec<usize> = self.sim.fighters.iter().map(|f| f.kind).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        kinds
     }
 
     pub fn clear(&mut self) {
@@ -325,13 +376,31 @@ impl Game {
         for f in &self.sim.fighters {
             counts[f.kind] += 1;
         }
+        let kinds = self.hub.as_ref().map_or_else(Vec::new, |h| h.kinds());
         let types: Vec<_> = self
             .sim
             .defs
             .iter()
-            .zip(&counts)
-            .map(|(def, count)| serde_json::json!({ "name": def.name, "count": count }))
+            .enumerate()
+            .map(|(i, def)| {
+                let kind = kinds.get(i);
+                serde_json::json!({
+                    "name": def.name,
+                    "count": counts[i],
+                    "generation": kind.map_or(0, |k| k.generation.load(std::sync::atomic::Ordering::Relaxed)),
+                    "skill": kind.and_then(|k| k.score()),
+                })
+            })
             .collect();
+        let learning = self.hub.as_ref().map(|h| {
+            serde_json::json!({
+                "training": h.training.load(std::sync::atomic::Ordering::Relaxed),
+                "threads": h.threads(),
+                "max_threads": train::max_threads(),
+                "battles": h.battles.load(std::sync::atomic::Ordering::Relaxed),
+                "settings": h.settings(),
+            })
+        });
         serde_json::json!({
             "mode": match self.mode { Mode::Sandbox => "sandbox", Mode::Team => "team" },
             "running": self.running,
@@ -347,6 +416,7 @@ impl Game {
             "sides": self.sim.sides(),
             "full": self.sim.fighters.len() >= MAX_FIGHTERS,
             "types": types,
+            "learning": learning,
             "maps": maps::MAPS,
             "buildings": maps::BUILDINGS,
         })
@@ -418,6 +488,26 @@ mod tests {
         }
         assert_eq!(game.winner, Some(1));
         assert!(!game.running);
+    }
+
+    #[test]
+    fn tuning_commands_reach_the_learning_settings() {
+        let mut game = game();
+        assert!(game.command(r#"{"cmd":"training","on":false}"#).is_err(), "no learning attached");
+        game.hub = Some(Hub::new(&game.sim.defs, None));
+        game.command(r#"{"cmd":"tune","settings":{"aggression":0.9,"batch":1}}"#).unwrap();
+        let s = game.state();
+        assert!((s["learning"]["settings"]["aggression"].as_f64().unwrap() - 0.9).abs() < 1e-6);
+        assert_eq!(s["learning"]["settings"]["batch"], 256);
+        assert!(game.command(r#"{"cmd":"tune","settings":{"cheat":1}}"#).is_err());
+        assert!(game.command(r#"{"cmd":"tune","settings":{"aggression":"lots"}}"#).is_err());
+        game.command(r#"{"cmd":"tune_defaults"}"#).unwrap();
+        game.command(r#"{"cmd":"brain","action":"reset","kind":2}"#).unwrap();
+        click(&mut game, 500.0, 400.0);
+        for _ in 0..30 {
+            game.update(0.05);
+        }
+        assert_eq!(game.present(), vec![0]);
     }
 
     #[test]

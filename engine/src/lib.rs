@@ -5,17 +5,22 @@ pub mod fighter;
 pub mod fx;
 pub mod game;
 pub mod maps;
+pub mod ppo;
 pub mod render;
 #[cfg(target_os = "macos")]
 pub mod share_mac;
 pub mod sim;
+pub mod train;
 pub mod view;
 pub mod world;
+
+use std::sync::Arc;
 
 use ffi::SharedFrame;
 use game::Game;
 use render::{Camera, Renderer, Scene};
 use sim::Sim;
+use train::Hub;
 
 const BUFFERS: usize = 2;
 
@@ -27,6 +32,8 @@ pub struct Engine {
     audio: audio::Audio,
     atlas: view::Atlas,
     uploaded: u32,
+    hub: Arc<Hub>,
+    arena_sent: f64,
     #[cfg(target_os = "macos")]
     targets: Vec<share_mac::SharedTarget>,
     next: usize,
@@ -36,12 +43,30 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// An engine that saves nothing and does not train: for tests.
     pub fn new() -> Result<Self, String> {
+        Self::with_data(None)
+    }
+
+    /// The engine the app runs: brains are kept on this machine and practice starts at once.
+    pub fn for_app() -> Result<Self, String> {
+        let engine = Self::with_data(train::data_dir())?;
+        engine.hub.start();
+        Ok(engine)
+    }
+
+    fn with_data(dir: Option<std::path::PathBuf>) -> Result<Self, String> {
+        let roster = fighter::roster();
+        let hub = Hub::new(&roster, dir);
+        let mut game = Game::new(Sim::new(roster, seed()));
+        game.hub = Some(hub.clone());
         Ok(Self {
+            hub,
+            arena_sent: 0.0,
             renderer: Renderer::new()?,
             width: 960,
             height: 540,
-            game: Game::new(Sim::new(fighter::roster(), seed())),
+            game,
             audio: audio::Audio::default(),
             atlas: view::Atlas::built_in(),
             uploaded: 0,
@@ -67,6 +92,10 @@ impl Engine {
 
     fn step(&mut self, dt: f32) -> (Camera, Scene) {
         let events = self.game.update(dt);
+        if self.game.time - self.arena_sent > 2.0 {
+            self.arena_sent = self.game.time;
+            self.hub.set_arena(&self.game.sim.world, self.game.present());
+        }
         if !self.game.muted {
             for e in &events {
                 self.audio.play(e.kind, self.game.time);
@@ -126,6 +155,12 @@ impl Engine {
 
     pub fn state(&mut self) -> Result<String, String> {
         Ok(self.game.state().to_string())
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.hub.shutdown();
     }
 }
 
