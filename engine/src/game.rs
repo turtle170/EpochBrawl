@@ -100,6 +100,8 @@ pub struct Game {
     pub building: usize,
     pub map: String,
     pub winner: Option<u8>,
+    /// Something the player should be told once, such as a character that would not load.
+    pub notice: String,
     pub view: (u32, u32),
     pub time: f64,
     /// How far between the last tick and the next, for drawing.
@@ -111,6 +113,8 @@ pub struct Game {
 }
 
 const MAX_STEPS_PER_FRAME: u32 = 12;
+/// Types after these are the player's own.
+const BUILT_IN: usize = 8;
 
 impl Game {
     pub fn new(sim: Sim) -> Self {
@@ -129,6 +133,7 @@ impl Game {
             building: 0,
             map: maps::MAPS[0].to_string(),
             winner: None,
+            notice: String::new(),
             view: (960, 540),
             time: 0.0,
             blend: 1.0,
@@ -389,6 +394,8 @@ impl Game {
                     "count": counts[i],
                     "generation": kind.map_or(0, |k| k.generation.load(std::sync::atomic::Ordering::Relaxed)),
                     "skill": kind.and_then(|k| k.score()),
+                    "custom": i >= BUILT_IN,
+                    "problem": def.moves.iter().find_map(|m| m.broken.get().map(|why| format!("{}: {why}", m.name))),
                 })
             })
             .collect();
@@ -413,6 +420,7 @@ impl Game {
             "building": self.building,
             "map": self.map,
             "winner": self.winner,
+            "notice": self.notice,
             "sides": self.sim.sides(),
             "full": self.sim.fighters.len() >= MAX_FIGHTERS,
             "types": types,

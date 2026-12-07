@@ -146,6 +146,8 @@ internal sealed class GameView : Control
                         Width = (int)frame.Width,
                         Height = (int)frame.Height,
                         Format = PlatformGraphicsExternalImageFormat.B8G8R8A8UNorm,
+                        // The engine writes the first row at the top; without this the picture is upside down.
+                        TopLeftOrigin = true,
                     });
                 var ready = _interop.ImportSemaphore(
                     new PlatformHandle(frame.Event, KnownPlatformGraphicsExternalSemaphoreHandleTypes.MetalSharedEvent));

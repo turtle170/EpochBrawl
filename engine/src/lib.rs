@@ -5,8 +5,10 @@ pub mod fighter;
 pub mod fx;
 pub mod game;
 pub mod maps;
+pub mod package;
 pub mod ppo;
 pub mod render;
+pub mod script;
 #[cfg(target_os = "macos")]
 pub mod share_mac;
 pub mod sim;
@@ -33,6 +35,9 @@ pub struct Engine {
     audio: audio::Audio,
     atlas: view::Atlas,
     uploaded: u32,
+    /// Sprite rows of player characters, in the order they follow the built-in fighters.
+    custom: Vec<Vec<u8>>,
+    data: Option<std::path::PathBuf>,
     hub: Arc<Hub>,
     arena_sent: f64,
     #[cfg(target_os = "macos")]
@@ -61,10 +66,10 @@ impl Engine {
 
     fn with_data(dir: Option<std::path::PathBuf>) -> Result<Self, String> {
         let roster = fighter::roster();
-        let hub = Hub::new(&roster, dir);
+        let hub = Hub::new(&roster, dir.clone());
         let mut game = Game::new(Sim::new(roster, seed()));
         game.hub = Some(hub.clone());
-        Ok(Self {
+        let mut engine = Self {
             hub,
             arena_sent: 0.0,
             renderer: Renderer::new()?,
@@ -74,6 +79,8 @@ impl Engine {
             audio: audio::Audio::default(),
             atlas: view::Atlas::built_in(),
             uploaded: 0,
+            custom: Vec::new(),
+            data: dir,
             #[cfg(target_os = "macos")]
             targets: Vec::new(),
             #[cfg(target_os = "macos")]
@@ -83,7 +90,13 @@ impl Engine {
             #[cfg(target_os = "macos")]
             generation: 0,
             error: String::new(),
-        })
+        };
+        for character in engine.data.as_deref().map_or_else(Vec::new, package::installed) {
+            if let Err(why) = character.and_then(|c| engine.add_character(c)) {
+                engine.game.notice = format!("A character was not loaded. {why}");
+            }
+        }
+        Ok(engine)
     }
 
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
@@ -157,7 +170,80 @@ impl Engine {
     }
 
     pub fn command(&mut self, json: &str) -> Result<(), String> {
-        self.game.command(json)
+        let value: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("bad command: {e}"))?;
+        let path = || value["path"].as_str().map(std::path::PathBuf::from).ok_or_else(|| "a folder is needed".to_string());
+        match value["cmd"].as_str() {
+            Some("import") => self.import(&path()?),
+            Some("example") => package::write_example(&path()?).map(drop),
+            Some("remove_character") => self.remove_character(value["kind"].as_u64().ok_or("which character?")? as usize),
+            _ => self.game.command(json),
+        }
+    }
+
+    fn import(&mut self, folder: &std::path::Path) -> Result<(), String> {
+        let character = package::load(folder)?;
+        let known = self.game.sim.defs.iter().any(|d| d.name == character.def.name);
+        if !known && self.custom.len() >= package::MAX_CHARACTERS {
+            return Err(format!("only {} custom characters fit; remove one first", package::MAX_CHARACTERS));
+        }
+        if let Some(data) = &self.data {
+            package::install(&character, data)?;
+        }
+        self.add_character(character)?;
+        // Fighters already on the field belong to the old version.
+        self.game.clear();
+        self.game.kind = self.game.sim.defs.len() - 1;
+        Ok(())
+    }
+
+    fn add_character(&mut self, mut character: package::Character) -> Result<(), String> {
+        let builtin = self.game.sim.defs.len() - self.custom.len();
+        let at = self.game.sim.defs.iter().position(|d| d.name == character.def.name);
+        let slot = at.map_or(self.custom.len(), |i| i - builtin);
+        character.def.row = (view::Atlas::built_in().height / view::CELL) + slot as u32;
+        match at {
+            Some(i) => {
+                self.custom[slot] = character.row;
+                self.game.sim.defs[i] = character.def.clone();
+            }
+            None => {
+                self.custom.push(character.row);
+                self.game.sim.defs.push(character.def.clone());
+            }
+        }
+        self.hub.add_kind(character.def, character.brain);
+        self.rebuild_atlas()
+    }
+
+    fn remove_character(&mut self, kind: usize) -> Result<(), String> {
+        let builtin = self.game.sim.defs.len() - self.custom.len();
+        if kind < builtin || kind >= self.game.sim.defs.len() {
+            return Err("only your own characters can be removed".into());
+        }
+        let name = self.game.sim.defs[kind].name.clone();
+        if let Some(data) = &self.data {
+            package::uninstall(data, &name)?;
+        }
+        self.game.clear();
+        self.game.sim.defs.remove(kind);
+        for def in &mut self.game.sim.defs[kind..] {
+            def.row -= 1;
+        }
+        self.custom.remove(kind - builtin);
+        self.hub.remove_kind(&name);
+        self.game.kind = 0;
+        self.rebuild_atlas()
+    }
+
+    fn rebuild_atlas(&mut self) -> Result<(), String> {
+        let version = self.atlas.version;
+        let mut atlas = view::Atlas::built_in();
+        for row in &self.custom {
+            atlas.add_row(row)?;
+        }
+        atlas.version = version + 1;
+        self.atlas = atlas;
+        Ok(())
     }
 
     pub fn state(&mut self) -> Result<String, String> {
@@ -202,6 +288,49 @@ mod tests {
         let c = engine.frame_shared(0.016).unwrap();
         assert_eq!((c.width, c.height), (1, 1));
         assert!(c.generation > b.generation);
+    }
+}
+
+#[cfg(test)]
+mod characters {
+    use super::*;
+
+    #[test]
+    fn a_character_is_imported_kept_fights_and_is_removed() {
+        let root = std::env::temp_dir().join(format!("eb-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let data = root.join("data");
+        let mut engine = Engine::with_data(Some(data.clone())).unwrap();
+        let run = |engine: &mut Engine, cmd: &str, path: &std::path::Path| {
+            engine.command(&serde_json::json!({ "cmd": cmd, "path": path }).to_string())
+        };
+        run(&mut engine, "example", &root).unwrap();
+        run(&mut engine, "import", &root.join("my-character")).unwrap();
+        run(&mut engine, "import", &root.join("my-character")).unwrap();
+        assert_eq!(engine.game.sim.defs.len(), 9, "importing twice updates");
+        assert_eq!(engine.game.sim.defs[8].row, 10);
+        assert_eq!(engine.hub.kinds().len(), 9);
+        assert_eq!(engine.atlas.height, 11 * view::CELL);
+        engine.game.sim.spawn(8, 0, 10.5, 10.5).unwrap();
+        engine.game.sim.spawn(0, 1, 16.5, 10.5).unwrap();
+        for _ in 0..300 {
+            engine.game.update(1.0 / 30.0);
+        }
+        let state: serde_json::Value = serde_json::from_str(&engine.state().unwrap()).unwrap();
+        assert_eq!(state["types"][8]["custom"], true);
+        assert_eq!(state["types"][8]["problem"], serde_json::Value::Null);
+        drop(engine);
+
+        let mut engine = Engine::with_data(Some(data)).unwrap();
+        assert_eq!(engine.game.sim.defs.len(), 9, "still there after a restart");
+        assert!(engine.command(r#"{"cmd":"remove_character","kind":0}"#).is_err());
+        engine.command(r#"{"cmd":"remove_character","kind":8}"#).unwrap();
+        assert_eq!((engine.game.sim.defs.len(), engine.hub.kinds().len()), (8, 8));
+        assert_eq!(engine.atlas.height, 10 * view::CELL);
+        assert!(engine.command(r#"{"cmd":"import","path":"/nowhere"}"#).is_err());
+        assert!(engine.command(r#"{"cmd":"import"}"#).is_err());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 

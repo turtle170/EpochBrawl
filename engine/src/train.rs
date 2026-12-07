@@ -285,6 +285,11 @@ impl Hub {
         }
     }
 
+    pub fn remove_kind(&self, name: &str) {
+        write(&self.kinds).retain(|k| k.def.name != name);
+        write(&self.focus).clear();
+    }
+
     pub fn kinds(&self) -> Vec<Arc<Kind>> {
         read(&self.kinds).clone()
     }

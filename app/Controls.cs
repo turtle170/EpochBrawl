@@ -5,6 +5,7 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 
 namespace EpochBrawl;
 
@@ -77,6 +78,12 @@ internal sealed class Palette : ScrollViewer
     private readonly List<Button> _sides = [];
     private readonly Dictionary<string, Button> _tools = [];
     private readonly StackPanel _sidePanel = new();
+    private readonly Button _remove;
+    private readonly TextBlock _problem = new() { TextWrapping = TextWrapping.Wrap, FontSize = 12, Foreground = Brushes.Firebrick };
+    private int _selected;
+    private int _armedKind = -1;
+    private DateTime _armedUntil;
+    private string _notice = "";
 
     public Palette(EngineLink link)
     {
@@ -86,6 +93,14 @@ internal sealed class Palette : ScrollViewer
         var stack = new StackPanel { Margin = new Thickness(10, 0, 10, 10), Spacing = 2 };
         stack.Children.Add(Ui.Heading("Fighters (keys 1-8)"));
         stack.Children.Add(_fighters);
+        stack.Children.Add(_problem);
+        stack.Children.Add(Ui.Button("Import character…", () => PickFolder("Choose a character folder", "import"),
+            "A folder with character.json and sprite.png. Importing again updates it."));
+        stack.Children.Add(Ui.Button("New character files…", () => PickFolder("Where should the starter folder go?", "example"),
+            "Writes an example character you can edit"));
+        _remove = Ui.Button("Remove this character", Remove, "Your own folder and what it learned are kept");
+        _remove.IsVisible = false;
+        stack.Children.Add(_remove);
 
         var swatches = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
         for (var i = 0; i < SideColors.Length; i++)
@@ -137,8 +152,45 @@ internal sealed class Palette : ScrollViewer
         Content = stack;
     }
 
+    private async void PickFolder(string title, string command)
+    {
+        try
+        {
+            if (TopLevel.GetTopLevel(this) is not { } top) return;
+            var picked = await top.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = title });
+            if (picked.Count == 0 || picked[0].TryGetLocalPath() is not { } path) return;
+            if (_link.Send(command, ("path", path)))
+                _link.Fail(command == "import" ? "Character imported" : "Starter files written to my-character. Edit them, then import that folder.");
+        }
+        catch (Exception ex)
+        {
+            _link.Fail(ex.Message);
+        }
+    }
+
+    private void Remove()
+    {
+        // A second press confirms.
+        if (_armedKind == _selected && DateTime.UtcNow < _armedUntil)
+        {
+            _armedKind = -1;
+            _link.Send("remove_character", ("kind", _selected));
+            return;
+        }
+
+        _armedKind = _selected;
+        _armedUntil = DateTime.UtcNow.AddSeconds(4);
+        _remove.Content = "Press again to remove";
+    }
+
     public void Update(JsonElement state)
     {
+        if (state.Text("notice") is { Length: > 0 } notice && notice != _notice)
+        {
+            _notice = notice;
+            _link.Fail(notice);
+        }
+
         var types = state.GetProperty("types");
         while (_fighters.Children.Count > types.GetArrayLength())
             _fighters.Children.RemoveAt(_fighters.Children.Count - 1);
@@ -156,11 +208,20 @@ internal sealed class Palette : ScrollViewer
             var button = (Button)_fighters.Children[index];
             var count = type.GetProperty("count").GetInt32();
             var generation = type.TryGetProperty("generation", out var g) ? g.GetInt32() : 0;
-            var text = type.Text("name") + (count > 0 ? $"  ×{count}" : "") + (generation > 0 ? $"  · gen {generation}" : "");
+            var broken = type.GetProperty("problem").ValueKind == JsonValueKind.String;
+            var text = (broken ? "⚠ " : "") + type.Text("name") + (count > 0 ? $"  ×{count}" : "") + (generation > 0 ? $"  · gen {generation}" : "");
             if (!Equals(button.Content, text)) button.Content = text;
             Ui.Select(button, tool == "fighter" && index == selected);
             index++;
         }
+
+        _selected = selected;
+        var current = types[selected];
+        _remove.IsVisible = current.GetProperty("custom").GetBoolean();
+        if (_armedKind != selected || DateTime.UtcNow >= _armedUntil) _remove.Content = "Remove this character";
+        var problem = current.GetProperty("problem");
+        _problem.Text = problem.ValueKind == JsonValueKind.String ? $"Move switched off. {problem.GetString()}" : "";
+        _problem.IsVisible = _problem.Text.Length > 0;
 
         if (_buildings.Children.Count == 0)
         {

@@ -1,6 +1,7 @@
 //! The headless battle: fixed 30 Hz ticks, deterministic for a given seed.
 
 use crate::fighter::{FighterDef, Look, Move, MoveKind, SLOTS};
+use crate::script::{self, Effect};
 use crate::world::{Cell, World, H, UNREACHABLE, W};
 
 pub const TICK: f32 = 1.0 / 30.0;
@@ -312,7 +313,7 @@ impl Sim {
         let f = &self.fighters[i];
         let mut mask = 1;
         for (slot, m) in self.defs[f.kind].moves.iter().take(SLOTS).enumerate() {
-            if f.cooldowns[slot] <= 0.0 && self.pick_target(i, m, target::NEAREST).is_some() {
+            if f.cooldowns[slot] <= 0.0 && m.broken.get().is_none() && self.pick_target(i, m, target::NEAREST).is_some() {
                 mask |= 1 << (slot + 1);
             }
         }
@@ -597,6 +598,9 @@ impl Sim {
             return;
         }
         let Some(m) = self.defs[f.kind].moves.get(slot - 1).cloned() else { return };
+        if m.broken.get().is_some() {
+            return;
+        }
         let Some(t) = self.pick_target(i, &m, f.action.target) else { return };
         let dx = self.fighters[t].x - self.fighters[i].x;
         let f = &mut self.fighters[i];
@@ -605,7 +609,94 @@ impl Sim {
         if dx.abs() > 0.05 {
             f.facing = dx.signum();
         }
-        self.perform(i, t, &m);
+        match &m.script {
+            Some(source) => self.perform_script(i, t, &m, source),
+            None => self.perform(i, t, &m),
+        }
+    }
+
+    /// Run a player's move and apply what it asks for, never beyond what the move declares:
+    /// damage (or healing) adds up to at most `power`, blocks are damaged once, and nothing lands
+    /// further than `range`.
+    fn perform_script(&mut self, i: usize, t: usize, m: &Move, source: &str) {
+        let body = |f: &Fighter, max_hp: f32| script::Body { x: f.x, y: f.y, hp: f.hp, max_hp };
+        let (me, target) = (&self.fighters[i], &self.fighters[t]);
+        let (from, to) = (me.pos(), target.pos());
+        let (side, id, facing) = (me.side, me.id, me.facing);
+        let context = script::Context {
+            me: body(me, self.defs[me.kind].hp),
+            target: body(target, self.defs[target.kind].hp),
+            range: m.range,
+            power: m.power,
+            radius: m.radius,
+            block_damage: m.block_damage,
+            roll: self.rng.f32(),
+        };
+        let effects = match script::run(source, &context) {
+            Ok(effects) => effects,
+            Err(why) => {
+                let _ = m.broken.set(why);
+                return;
+            }
+        };
+        let mut left = m.power;
+        let mut blocks = m.block_damage;
+        // NaN and negatives spend nothing.
+        let mut spend = |wanted: f32| {
+            let given = wanted.max(0.0).min(left);
+            left -= given;
+            given
+        };
+        for effect in effects {
+            match effect {
+                Effect::Heal(amount) if m.heals() => self.heal(t, spend(amount), id),
+                // A healing move's target is a friend: it can do nothing but heal.
+                _ if m.heals() => {}
+                Effect::Heal(_) => {}
+                Effect::Hit(damage) => {
+                    self.event(EventKind::Swing, from, side, facing, m.range);
+                    match self.world.blocker(from, to) {
+                        Some(cell) => self.damage_block(cell, std::mem::take(&mut blocks)),
+                        None => self.hurt(t, spend(damage), id),
+                    }
+                }
+                Effect::Shoot { damage, angle } => {
+                    let angle = if angle.is_finite() { angle.clamp(-60.0, 60.0).to_radians() } else { 0.0 };
+                    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+                    let aim = (from.0 + dx * angle.cos() - dy * angle.sin(), from.1 + dx * angle.sin() + dy * angle.cos());
+                    let shot = Move {
+                        kind: MoveKind::Projectile,
+                        power: spend(damage),
+                        block_damage: std::mem::take(&mut blocks),
+                        ..m.clone()
+                    };
+                    self.shoot(i, aim, &shot);
+                }
+                Effect::Explode { damage, x, y } => {
+                    if !x.is_finite() || !y.is_finite() {
+                        continue;
+                    }
+                    let (dx, dy) = (x - from.0, y - from.1);
+                    let scale = (m.range / dx.hypot(dy).max(0.01)).min(1.0);
+                    let at = (from.0 + dx * scale, from.1 + dy * scale, from.2);
+                    let damage = spend(damage);
+                    self.explode(at, m.radius, damage, std::mem::take(&mut blocks), side, id);
+                }
+                Effect::Knock(distance) => self.knock(t, (from.0, from.1), distance.max(0.0).min(2.0)),
+                Effect::Dash(damage) => {
+                    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+                    let length = dx.hypot(dy).max(0.01);
+                    self.fighters[i].dash = Some(Dash {
+                        vx: dx / length * 13.0,
+                        vy: dy / length * 13.0,
+                        left: m.range,
+                        power: spend(damage),
+                        block_damage: std::mem::take(&mut blocks),
+                    });
+                    self.event(EventKind::Dash, from, side, facing, 0.0);
+                }
+            }
+        }
     }
 
     fn dash_step(&mut self, i: usize, mut dash: Dash) {
@@ -924,6 +1015,36 @@ mod tests {
         sim.spawn(0, 1, 15.5, 10.5).unwrap();
         run(&mut sim, 20.0);
         assert!(sim.sides().iter().filter(|n| **n > 0).count() == 1, "they never met");
+    }
+
+    fn scripted_move(kind: MoveKind, source: &str) -> Sim {
+        let mut defs = roster();
+        let m = &mut defs[0].moves[0];
+        (m.kind, m.range, m.power, m.script) = (kind, 8.0, 20.0, Some(source.into()));
+        defs[0].moves.truncate(1);
+        let mut sim = Sim::new(defs, 1);
+        sim.spawn(0, 0, 10.5, 10.5).unwrap();
+        sim.spawn(1, 1, 12.5, 10.5).unwrap();
+        sim.act(0, Action { movement: movement::STAY, slot: 1, target: target::NEAREST });
+        sim.step();
+        sim
+    }
+
+    #[test]
+    fn a_script_cannot_exceed_what_its_move_declares() {
+        let sim = scripted_move(MoveKind::Melee, "return function() for i = 1, 16 do hit(1000) heal(1000) end end");
+        let lost = sim.defs[1].hp - sim.fighters[1].hp;
+        assert!((lost - 20.0 * (1.0 - sim.defs[1].armor)).abs() < 0.01, "lost {lost}");
+        assert_eq!(sim.fighters[0].tally.healed, 0.0);
+        let sim = scripted_move(MoveKind::Melee, "return function() hit(0/0) hit(-50) end");
+        assert_eq!(sim.fighters[1].hp, sim.defs[1].hp);
+    }
+
+    #[test]
+    fn a_failing_script_switches_its_move_off() {
+        let sim = scripted_move(MoveKind::Melee, "return function() while true do end end");
+        assert!(sim.defs[0].moves[0].broken.get().unwrap().contains("too long"));
+        assert_eq!(sim.usable(0), 1, "only doing nothing is left");
     }
 
     #[test]

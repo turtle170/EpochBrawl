@@ -1,5 +1,7 @@
 //! Fighters are data: stats and up to four moves. Built-in and player-made ones use the same shape.
 
+use std::sync::{Arc, OnceLock};
+
 use serde::{Deserialize, Serialize};
 
 pub const SLOTS: usize = 4;
@@ -41,6 +43,9 @@ pub struct Move {
     /// Luau source that carries the move out within the limits above.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
+    /// Why the script was switched off. Shared by every copy of this move.
+    #[serde(skip)]
+    pub broken: Arc<OnceLock<String>>,
 }
 
 impl Move {
@@ -103,7 +108,7 @@ impl FighterDef {
 }
 
 fn mv(name: &str, kind: MoveKind, range: f32, cooldown: f32, power: f32, block_damage: u8) -> Move {
-    Move { name: name.into(), kind, range, cooldown, power, radius: 0.0, block_damage, look: Look::Arrow, script: None }
+    Move { name: name.into(), kind, range, cooldown, power, radius: 0.0, block_damage, look: Look::Arrow, script: None, broken: Default::default() }
 }
 
 /// The eight built-in fighters, in atlas row order.

@@ -104,11 +104,11 @@ This interface must exist from stage 2. Changing it later discards every trained
 ## 6. Player creations
 - Movesets are written in Luau.
 - Looks are PNG sprite sheets that follow a template we provide.
-- **[Call]** A character is one package file: a manifest (stats, moves), sprite sheet, Luau scripts, and optionally a trained brain.
+- **[Call]** A character is one folder: `character.json` (stats, moves), `sprite.png`, Luau scripts, and optionally `brain.brain`. Players share it by zipping it themselves. This replaces an earlier plan for a single package file, and removes the archive-handling risk.
 
 Packages from other people are untrusted:
 - Scripts run sandboxed with time and memory limits, and no file, network, or process access.
-- Import validates sizes, image dimensions, and archive paths (no writing outside the package folder).
+- Import validates sizes, image dimensions, and script file names, and refuses links, so a folder cannot reach outside itself.
 - **[Call]** A failing or over-budget script disables that move and tells the player. It never stops the game.
 - **[Call]** Brain files are plain numeric data, never a format that can execute code.
 
@@ -208,3 +208,9 @@ One design, built in order. Each stage ends with something that runs. Each gets 
 - [Call] The fight on screen does not add experience. Practice fights in the background do the learning, and they favour the player's map and fighter types.
 - [Call] Choices on screen are sharpened (less random than during practice).
 - [Open] In a 4 minute run, ranged fighters beat the scripted opponent; swordsman, cavalry and healer did not yet.
+
+## Scripting as built
+
+- [Call] A script returns a function and asks for effects: hit, shoot, explode, knock, dash, heal. The engine applies them within the move's declared power, range, radius and block damage.
+- [Call] `pcall`, `require`, `loadstring`, `print` and random numbers are removed. Limits: 4000 interrupt checks and 4 MB per script.
+- Measured cost on the development machine: about 2.7 microseconds per use of the example move.
