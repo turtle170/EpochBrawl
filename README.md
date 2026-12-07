@@ -10,13 +10,13 @@ Offline by design: no accounts, no data collection, no online play.
 macOS 13 or newer (Apple silicon or Intel), in Terminal:
 
 ```bash
-curl -fsSL https://github.com/OWNER/EpochBrawl/releases/latest/download/install.sh | bash
+curl -fsSL https://github.com/turtle170/EpochBrawl/releases/latest/download/install.sh | bash
 ```
 
 64-bit Windows 10 or 11, in PowerShell:
 
 ```powershell
-irm https://github.com/OWNER/EpochBrawl/releases/latest/download/install.ps1 | iex
+irm https://github.com/turtle170/EpochBrawl/releases/latest/download/install.ps1 | iex
 ```
 
 Both installers download the latest release, check it against its published checksum and install
