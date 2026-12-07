@@ -1,0 +1,110 @@
+name: release
+
+# A tag like v0.1.0 builds, tests and publishes. "Run workflow" only builds and tests.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+  AVALONIA_TELEMETRY_OPTOUT: "1"
+
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-latest, arch: arm64 }
+          - { runner: macos-15-intel, arch: x64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - run: cargo test
+      - run: bash scripts/package-mac.sh ${{ matrix.arch }}
+      - run: ditto -c -k --keepParent dist/EpochBrawl.app dist/EpochBrawl-macos-${{ matrix.arch }}.zip
+      - name: Install with the real installer
+        run: |
+          mkdir serve
+          cp dist/*.zip serve/
+          (cd serve && shasum -a 256 *.zip > SHA256SUMS)
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory serve &
+          sleep 3
+          EPOCHBRAWL_BASE=http://127.0.0.1:8765 EPOCHBRAWL_APPS="$RUNNER_TEMP/apps" bash scripts/install.sh
+          kill %1
+      - name: Draw some frames
+        continue-on-error: true # build machines may have no usable GPU
+        run: EPOCHBRAWL_DATA="$RUNNER_TEMP/data" "$RUNNER_TEMP/apps/EpochBrawl.app/Contents/MacOS/EpochBrawl" --selftest 90
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*.zip
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.x
+      - run: cargo test
+      - run: ./scripts/package-windows.ps1
+        shell: pwsh
+      - name: Install with the real installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory serve | Out-Null
+          Copy-Item dist\*.zip serve
+          $hash = (Get-FileHash -Algorithm SHA256 serve\EpochBrawl-windows-x64.zip).Hash.ToLower()
+          "$hash  EpochBrawl-windows-x64.zip" | Set-Content serve\SHA256SUMS
+          $server = Start-Process python -ArgumentList '-m','http.server','8765','--bind','127.0.0.1','--directory','serve' -PassThru
+          Start-Sleep 3
+          $env:EPOCHBRAWL_BASE = 'http://127.0.0.1:8765'
+          # The same way players run it: Windows PowerShell, piped into iex.
+          powershell -NoProfile -Command "`$ErrorActionPreference = 'Stop'; Get-Content -Raw scripts\install.ps1 | Invoke-Expression"
+          Stop-Process $server
+          if (-not (Test-Path "$env:LOCALAPPDATA\Programs\EpochBrawl\EpochBrawl.exe")) { throw 'not installed' }
+      - name: Draw some frames
+        continue-on-error: true # build machines may have no usable GPU
+        shell: pwsh
+        run: |
+          $env:EPOCHBRAWL_DATA = "$env:RUNNER_TEMP\data"
+          $game = Start-Process "$env:LOCALAPPDATA\Programs\EpochBrawl\EpochBrawl.exe" -ArgumentList '--selftest','90' -PassThru -RedirectStandardOutput out.txt
+          if (-not $game.WaitForExit(120000)) { $game.Kill(); throw 'the self-test hung' }
+          Get-Content out.txt
+          if (-not (Select-String -Quiet 'frames=' out.txt)) { throw 'the self-test failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v5
+        with:
+          path: out
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd out && sha256sum *.zip > SHA256SUMS)
+          sed "s|__REPO__|$GITHUB_REPOSITORY|g" scripts/install.sh > out/install.sh
+          sed "s|__REPO__|$GITHUB_REPOSITORY|g" scripts/install.ps1 > out/install.ps1
+          gh release create "$GITHUB_REF_NAME" out/* --title "EpochBrawl $GITHUB_REF_NAME" \
+            --notes "Install instructions are in the README."

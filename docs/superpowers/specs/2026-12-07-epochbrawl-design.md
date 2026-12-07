@@ -214,3 +214,12 @@ One design, built in order. Each stage ends with something that runs. Each gets 
 - [Call] A script returns a function and asks for effects: hit, shoot, explode, knock, dash, heal. The engine applies them within the move's declared power, range, radius and block damage.
 - [Call] `pcall`, `require`, `loadstring`, `print` and random numbers are removed. Limits: 4000 interrupt checks and 4 MB per script.
 - Measured cost on the development machine: about 2.7 microseconds per use of the example move.
+
+## Release as built
+
+- [Call] Releases are GitHub releases, built by `.github/workflows/release.yml` from a `v*` tag on free standard runners (public repository). The workflow writes the repository name into the installers.
+- [Call] macOS installs to `~/Applications`, Windows to `%LOCALAPPDATA%\Programs\EpochBrawl`. Both check SHA-256 and keep the old copy until the new one is ready.
+- [Call] The Windows engine links the C runtime statically, so no redistributable is needed.
+- [Call] Browser play checks the Host header and token on every request, and Origin on commands.
+- [Call] WAV is decoded with `hound`, which keeps MPL-licensed code out of the build.
+- [Open] Windows has not been run by a person.
