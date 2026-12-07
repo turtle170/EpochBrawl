@@ -22,6 +22,7 @@ use render::{Camera, Renderer, Scene};
 use sim::Sim;
 use train::Hub;
 
+#[cfg(target_os = "macos")]
 const BUFFERS: usize = 2;
 
 pub struct Engine {
@@ -36,8 +37,11 @@ pub struct Engine {
     arena_sent: f64,
     #[cfg(target_os = "macos")]
     targets: Vec<share_mac::SharedTarget>,
+    #[cfg(target_os = "macos")]
     next: usize,
+    #[cfg(target_os = "macos")]
     value: u64,
+    #[cfg(target_os = "macos")]
     generation: u32,
     pub(crate) error: String,
 }
@@ -72,8 +76,11 @@ impl Engine {
             uploaded: 0,
             #[cfg(target_os = "macos")]
             targets: Vec::new(),
+            #[cfg(target_os = "macos")]
             next: 0,
+            #[cfg(target_os = "macos")]
             value: 0,
+            #[cfg(target_os = "macos")]
             generation: 0,
             error: String::new(),
         })
@@ -217,6 +224,12 @@ mod snapshot {
             for n in 0..3 {
                 engine.game.sim.spawn(k, 0, 3.5 + n as f32 * 1.4, 8.5 + k as f32 * 2.0);
                 engine.game.sim.spawn(k, 1, 44.5 - n as f32 * 1.4, 8.5 + k as f32 * 2.0);
+            }
+        }
+        // Some start upstairs and on roofs, to check how upper floors look.
+        for (kind, x, y, z) in [(2, 23.5, 14.5, 3), (3, 24.5, 15.5, 2), (2, 11.5, 7.5, 2), (5, 11.5, 6.5, 1), (6, 36.5, 23.5, 2)] {
+            if engine.game.sim.spawn(kind, 0, x, y).is_some() {
+                engine.game.sim.fighters.last_mut().unwrap().z = z;
             }
         }
         let mut pixels = vec![0u8; (w * h * 4) as usize];

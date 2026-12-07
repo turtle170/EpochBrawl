@@ -51,7 +51,9 @@ internal sealed class GameView : Control
         _running = true;
         try
         {
-            var interop = await _compositor.TryGetCompositionGpuInterop();
+            // EPOCHBRAWL_COPY_FRAMES=1 forces the fallback, for broken drivers and for testing it.
+            var copy = Environment.GetEnvironmentVariable("EPOCHBRAWL_COPY_FRAMES") == "1";
+            var interop = copy ? null : await _compositor.TryGetCompositionGpuInterop();
             if (interop is not null
                 && interop.SupportedImageHandleTypes.Contains(KnownPlatformGraphicsExternalImageHandleTypes.IOSurfaceRef)
                 && interop.SupportedSemaphoreTypes.Contains(KnownPlatformGraphicsExternalSemaphoreHandleTypes.MetalSharedEvent))

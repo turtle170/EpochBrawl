@@ -804,7 +804,7 @@ mod tests {
     use super::*;
     use crate::brain;
     use crate::fighter::roster;
-    use crate::world::WALL_HP;
+    use crate::world::{FLOOR_HP, WALL_HP};
 
     fn run(sim: &mut Sim, seconds: f32) {
         for _ in 0..(seconds / TICK) as u32 {
@@ -879,6 +879,51 @@ mod tests {
         sim.explode((7.5, 5.5, 0), 1.7, 26.0, 12, 0, 0);
         assert_eq!(sim.world.wall(Cell::new(8, 5, 0)), 0);
         assert!(sim.events.iter().any(|e| e.kind == EventKind::Break));
+    }
+
+    #[test]
+    fn a_swordsman_climbs_a_tower_to_reach_an_enemy() {
+        let mut sim = Sim::new(roster(), 3);
+        assert!(crate::maps::stamp(&mut sim.world, 1, 10, 10));
+        sim.spawn(0, 0, 3.5, 3.5).unwrap();
+        sim.spawn(0, 1, 12.5, 12.5).unwrap();
+        sim.fighters[1].z = 3;
+        // The one on top stands still.
+        for _ in 0..(20.0 / TICK) as u32 {
+            if sim.due(0) {
+                let action = brain::scripted(&sim, 0);
+                sim.act(0, action);
+            }
+            sim.step();
+        }
+        assert_eq!(sim.fighters[0].z, 3, "never reached the top");
+        assert!(sim.fighters[1].hp < sim.defs[0].hp, "never landed a hit");
+    }
+
+    #[test]
+    fn breaking_a_floor_drops_the_fighter_on_it() {
+        let mut sim = Sim::new(roster(), 1);
+        assert!(crate::maps::stamp(&mut sim.world, 2, 10, 10));
+        sim.spawn(0, 0, 11.5, 11.5).unwrap();
+        sim.fighters[0].z = 1;
+        let hp = sim.fighters[0].hp;
+        sim.damage_block(Cell::new(11, 11, 1), FLOOR_HP);
+        sim.step();
+        assert_eq!(sim.fighters[0].z, 0);
+        assert!(sim.fighters[0].hp < hp, "a fall should hurt");
+    }
+
+    #[test]
+    fn fighters_walk_through_a_hole_in_a_wall() {
+        let mut sim = Sim::new(roster(), 1);
+        for y in 0..H {
+            sim.world.set_wall(Cell::new(12, y, 0), WALL_HP);
+        }
+        sim.damage_block(Cell::new(12, 10, 0), WALL_HP);
+        sim.spawn(0, 0, 9.5, 10.5).unwrap();
+        sim.spawn(0, 1, 15.5, 10.5).unwrap();
+        run(&mut sim, 20.0);
+        assert!(sim.sides().iter().filter(|n| **n > 0).count() == 1, "they never met");
     }
 
     #[test]
