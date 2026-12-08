@@ -16,11 +16,11 @@ internal sealed class LearningPanel : ScrollViewer
     [
         ("aggression", "Temper", "careful", "reckless"),
         ("teamwork", "Loyalty", "loner", "team player"),
-        ("speed", "Learning pace", "steady", "fast"),
     ];
 
     private static readonly (string Key, string Label, double Min, double Max, double Step, string Format)[] Advanced =
     [
+        ("speed", "Step size: 0 steady, 1 jumpy", 0, 1, 0.05, "0.00"),
         ("learning_rate", "Learning rate", 0.00001, 0.01, 0.0001, "0.00000"),
         ("discount", "Foresight (gamma)", 0.5, 0.999, 0.005, "0.000"),
         ("smoothing", "GAE lambda", 0.5, 1, 0.01, "0.00"),
@@ -38,10 +38,9 @@ internal sealed class LearningPanel : ScrollViewer
     ];
 
     private readonly EngineLink _link;
-    private readonly CheckBox _training = new() { Content = "Fighters learn" };
     private readonly TextBlock _battles = new() { Opacity = 0.7, FontSize = 12 };
-    private readonly Slider _threads = new() { Minimum = 1, Maximum = 1, TickFrequency = 1, IsSnapToTickEnabled = true };
-    private readonly TextBlock _threadsLabel = new();
+    private readonly Slider _pace = new() { Minimum = 0, Maximum = 1, TickFrequency = 1, SmallChange = 1, IsSnapToTickEnabled = true };
+    private readonly TextBlock _paceLabel = new() { TextWrapping = TextWrapping.Wrap };
     private readonly Dictionary<string, Slider> _sliders = [];
     private readonly Dictionary<string, NumericUpDown> _numbers = [];
     private readonly TextBlock _selected = new() { TextWrapping = TextWrapping.Wrap };
@@ -52,6 +51,9 @@ internal sealed class LearningPanel : ScrollViewer
     private int _kind;
     private bool _updating;
 
+    /// <summary>False while the player has put the panel away.</summary>
+    public bool Wanted { get; set; } = true;
+
     public LearningPanel(EngineLink link)
     {
         _link = link;
@@ -59,19 +61,17 @@ internal sealed class LearningPanel : ScrollViewer
         var stack = new StackPanel { Margin = new Thickness(10, 0, 14, 10), Spacing = 4 };
 
         stack.Children.Add(Ui.Heading("Learning"));
-        _training.IsCheckedChanged += (_, _) =>
+        stack.Children.Add(_paceLabel);
+        AutomationProperties.SetName(_pace, "Training pace: off to maximum");
+        _pace.ValueChanged += (_, e) =>
         {
-            if (!_updating) _link.Send("training", ("on", _training.IsChecked == true));
+            var cores = (int)Math.Round(e.NewValue);
+            DescribePace(cores, (int)_pace.Maximum);
+            if (!_updating) _link.Send("pace", ("cores", cores));
         };
-        stack.Children.Add(_training);
+        stack.Children.Add(_pace);
+        stack.Children.Add(Ends("off", "maximum"));
         stack.Children.Add(_battles);
-        stack.Children.Add(_threadsLabel);
-        AutomationProperties.SetName(_threads, "Processor cores used for practice");
-        _threads.ValueChanged += (_, e) =>
-        {
-            if (!_updating) _link.Send("threads", ("count", (int)Math.Round(e.NewValue)));
-        };
-        stack.Children.Add(_threads);
 
         foreach (var (key, label, left, right) in Sliders)
         {
@@ -82,12 +82,7 @@ internal sealed class LearningPanel : ScrollViewer
             _sliders[key] = slider;
             stack.Children.Add(new TextBlock { Text = label, Margin = new Thickness(0, 6, 0, 0) });
             stack.Children.Add(slider);
-            var ends = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), Margin = new Thickness(0, -8, 0, 0) };
-            var low = new TextBlock { Text = left, FontSize = 11, Opacity = 0.6 };
-            var high = new TextBlock { Text = right, FontSize = 11, Opacity = 0.6, HorizontalAlignment = HorizontalAlignment.Right };
-            Grid.SetColumn(high, 1);
-            ends.Children.AddRange([low, high]);
-            stack.Children.Add(ends);
+            stack.Children.Add(Ends(left, right));
         }
 
         stack.Children.Add(Ui.Heading("Selected fighter"));
@@ -132,6 +127,23 @@ internal sealed class LearningPanel : ScrollViewer
         Content = stack;
     }
 
+    /// <summary>The names of the two ends, under a slider.</summary>
+    private static Grid Ends(string left, string right)
+    {
+        var ends = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"), Margin = new Thickness(0, -8, 0, 0) };
+        var low = new TextBlock { Text = left, FontSize = 11, Opacity = 0.6 };
+        var high = new TextBlock { Text = right, FontSize = 11, Opacity = 0.6, HorizontalAlignment = HorizontalAlignment.Right };
+        Grid.SetColumn(high, 1);
+        ends.Children.AddRange([low, high]);
+        return ends;
+    }
+
+    private void DescribePace(int cores, int max) => _paceLabel.Text = cores == 0
+        ? "Training pace: off, nobody learns"
+        : cores >= max
+            ? $"Training pace: maximum, all {max} cores"
+            : $"Training pace: {cores} of {max} cores";
+
     private void Tune(string key, JsonNode? value)
     {
         if (!_updating) _link.Send("tune", ("settings", new JsonObject { [key] = value }));
@@ -166,16 +178,17 @@ internal sealed class LearningPanel : ScrollViewer
     {
         if (_armed is not null && DateTime.UtcNow >= _armedUntil) Disarm();
         var learning = state.GetProperty("learning");
-        IsVisible = learning.ValueKind == JsonValueKind.Object;
-        if (!IsVisible) return;
+        var available = learning.ValueKind == JsonValueKind.Object;
+        IsVisible = available && Wanted;
+        if (!available) return;
 
         _updating = true;
-        _training.IsChecked = learning.GetProperty("training").GetBoolean();
         _battles.Text = $"{learning.GetProperty("battles").GetInt64():N0} practice fights so far";
-        _threads.Maximum = learning.GetProperty("max_threads").GetInt32();
-        var threads = learning.GetProperty("threads").GetInt32();
-        _threads.Value = threads;
-        _threadsLabel.Text = $"Processor cores for practice: {threads}";
+        _pace.Maximum = learning.GetProperty("max_pace").GetInt32();
+        var pace = learning.GetProperty("pace").GetInt32();
+        // Never move a slider someone is holding.
+        if (!_pace.IsKeyboardFocusWithin && !_pace.IsPointerOver) _pace.Value = pace;
+        DescribePace((int)_pace.Value, (int)_pace.Maximum);
 
         var settings = learning.GetProperty("settings");
         foreach (var (key, slider) in _sliders)

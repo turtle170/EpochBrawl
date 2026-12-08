@@ -1,11 +1,14 @@
-//! What a brain sees (see the stage 2 plan; changing the layout discards trained brains), and the
-//! fixed scripted brain used before learning and as the skill benchmark.
+//! What a brain sees, and the fixed scripted brain used before learning and as the skill benchmark.
+//! Changing the layout makes stored brains unreadable unless `ppo::Net::from_v1` learns to map them.
 
-use crate::fighter::{MoveKind, SLOTS};
+use crate::fighter::{MoveKind, SLOTS, SPECIAL};
 use crate::sim::{movement, target, Action, Fighter, Sim};
 use crate::world::{Cell, LEVELS};
 
-pub const OBS: usize = 96;
+/// Numbers describing one move.
+pub const PER_SLOT: usize = 10;
+/// Self (9), the moves, 3 enemies, 2 allies, the walls around, then stun and meter.
+pub const OBS: usize = 9 + SLOTS * PER_SLOT + 3 * 7 + 2 * 5 + 16 + 7;
 
 const COMPASS: [(f32, f32); 8] =
     [(1.0, 0.0), (0.7, 0.7), (0.0, 1.0), (-0.7, 0.7), (-1.0, 0.0), (-0.7, -0.7), (0.0, -1.0), (0.7, -0.7)];
@@ -46,12 +49,12 @@ pub fn observe(sim: &Sim, i: usize, out: &mut [f32; OBS]) -> u8 {
     put(enemies.len() as f32 / 20.0);
 
     for slot in 0..SLOTS {
-        match def.moves.get(slot) {
+        match def.slot(slot) {
             Some(m) => {
                 put(1.0);
                 put((mask >> (slot + 1) & 1) as f32);
                 put(me.cooldowns[slot] / m.cooldown);
-                put(m.range / 12.0);
+                put(m.reach() / 12.0);
                 put(m.cooldown / 6.0);
                 put(m.power / 60.0);
                 put(m.radius / 4.0);
@@ -59,7 +62,7 @@ pub fn observe(sim: &Sim, i: usize, out: &mut [f32; OBS]) -> u8 {
                 put(m.heals() as u8 as f32);
                 put((m.kind == MoveKind::Dash) as u8 as f32);
             }
-            None => (0..10).for_each(|_| put(0.0)),
+            None => (0..PER_SLOT).for_each(|_| put(0.0)),
         }
     }
 
@@ -73,7 +76,7 @@ pub fn observe(sim: &Sim, i: usize, out: &mut [f32; OBS]) -> u8 {
                 put(dx.hypot(dy) / 16.0);
                 put(f.hp / sim.defs[f.kind].hp);
                 put(sim.world.line_of_sight(me.pos(), f.pos()) as u8 as f32);
-                put(sim.defs[f.kind].moves.iter().map(|m| m.range).fold(0.0, f32::max) / 12.0);
+                put(sim.defs[f.kind].all_moves().map(|(_, m)| m.reach()).fold(0.0, f32::max) / 12.0);
             }
             None => (0..7).for_each(|_| put(0.0)),
         }
@@ -99,6 +102,15 @@ pub fn observe(sim: &Sim, i: usize, out: &mut [f32; OBS]) -> u8 {
             put(!sim.world.walkable(c) as u8 as f32);
         }
     }
+    // Combos: who is stunned, who cannot be, and what this fighter has charged up.
+    put(me.stun);
+    put(me.guard / 1.5);
+    put(me.meter);
+    put(me.chain as f32 / 2.0);
+    for k in 0..3 {
+        // Negative while an enemy cannot be stunned.
+        put(enemies.get(k).map_or(0.0, |(_, f)| if f.guard > 0.0 { -1.0 } else { f.stun }));
+    }
     debug_assert_eq!(at, OBS);
     mask
 }
@@ -110,17 +122,16 @@ pub fn scripted(sim: &Sim, i: usize) -> Action {
     let mask = sim.usable(i);
     let usable = |slot: usize| mask >> (slot + 1) & 1 == 1;
 
-    let heal = def.moves.iter().position(|m| m.heals());
-    if let Some(slot) = heal.filter(|s| usable(*s)) {
+    // The special is the strongest thing to do whenever it is there.
+    let heal = def.all_moves().filter(|(_, m)| m.heals()).map(|(s, _)| s).find(|s| usable(*s));
+    if let Some(slot) = heal {
         return Action { movement: movement::TO_ALLY, slot: slot as u8 + 1, target: target::HURT_ALLY };
     }
+    let worth = |slot: usize, power: f32| if slot == SPECIAL { f32::MAX } else { power };
     let best = def
-        .moves
-        .iter()
-        .enumerate()
-        .take(SLOTS)
+        .all_moves()
         .filter(|(s, m)| !m.heals() && usable(*s))
-        .max_by(|a, b| a.1.power.total_cmp(&b.1.power))
+        .max_by(|a, b| worth(a.0, a.1.power * a.1.count as f32).total_cmp(&worth(b.0, b.1.power * b.1.count as f32)))
         .map_or(0, |(s, _)| s as u8 + 1);
 
     let Some(e) = sim.nearest_enemy(i) else {
@@ -129,13 +140,13 @@ pub fn scripted(sim: &Sim, i: usize) -> Action {
     let enemy = &sim.fighters[e];
     let distance = (enemy.x - me.x).hypot(enemy.y - me.y);
     let sees = enemy.z == me.z && sim.world.line_of_sight(me.pos(), enemy.pos());
+    let healer = def.moves.iter().any(|m| m.heals());
     let shot = def
-        .moves
-        .iter()
-        .filter(|m| matches!(m.kind, MoveKind::Projectile | MoveKind::Explosion))
-        .map(|m| m.range)
+        .all_moves()
+        .filter(|(s, m)| *s != SPECIAL && matches!(m.kind, MoveKind::Projectile | MoveKind::Explosion))
+        .map(|(_, m)| m.range)
         .fold(0.0, f32::max);
-    let walk = if heal.is_some() && sim.sides()[me.side as usize] > 1 {
+    let walk = if healer && sim.sides()[me.side as usize] > 1 {
         if distance < 3.0 { movement::RETREAT } else { movement::TO_ALLY }
     } else if shot > 0.0 && sees && distance < shot * 0.9 {
         if distance < 3.0 && def.speed >= sim.defs[enemy.kind].speed { movement::RETREAT } else if distance < 1.5 { movement::APPROACH } else { movement::STAY }
@@ -157,10 +168,12 @@ mod tests {
         let mut obs = [9.0; OBS];
         assert_eq!(observe(&sim, 0, &mut obs), 1, "nothing to hit yet");
         assert!(obs.iter().all(|v| v.is_finite()));
-        assert_eq!(obs[49], 0.0, "no enemy present");
+        let enemy = 9 + SLOTS * PER_SLOT;
+        assert_eq!(obs[enemy], 0.0, "no enemy present");
         sim.spawn(2, 1, 1.5, 0.5).unwrap();
         let mask = observe(&sim, 0, &mut obs);
-        assert_eq!(mask & 0b10, 0b10, "slash is in reach");
-        assert_eq!(obs[49], 1.0);
+        let slash = 1 << (crate::fighter::BASIC + 1);
+        assert_eq!(mask & slash, slash, "slash is in reach");
+        assert_eq!(obs[enemy], 1.0);
     }
 }

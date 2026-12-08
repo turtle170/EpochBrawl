@@ -16,6 +16,7 @@
 <nav>
   <label>Fighter <select id="kind"></select></label>
   <label>Side <select id="side"><option value="0">Red</option><option value="1">Blue</option><option value="2">Yellow</option><option value="3">Green</option></select></label>
+  <label>Per click <select id="squad"><option value="1">1</option><option value="4">4</option><option value="9">9</option><option value="16">16</option><option value="25">25</option></select></label>
   <label>Tool <select id="tool"><option value="fighter">Place fighters</option><option value="wall">Walls</option><option value="water">Water</option><option value="erase">Erase</option></select></label>
   <label>Building <select id="building"><option value="">none</option></select></label>
   <label>Map <select id="map"></select></label>
@@ -54,6 +55,7 @@ view.addEventListener('wheel', e => { e.preventDefault(); send({ cmd: 'zoom', de
 
 $('kind').onchange = e => send({ cmd: 'select', kind: Number(e.target.value) });
 $('side').onchange = e => send({ cmd: 'side', side: Number(e.target.value) });
+$('squad').onchange = e => send({ cmd: 'squad', size: Number(e.target.value) });
 $('tool').onchange = e => send({ cmd: 'tool', tool: e.target.value });
 $('building').onchange = e => { if (e.target.value !== '') send({ cmd: 'building', index: Number(e.target.value) }); };
 $('map').onchange = e => send({ cmd: 'map', name: e.target.value });
@@ -77,7 +79,7 @@ async function refresh() {
     fill($('building'), s.buildings, 1);
     paused = s.paused;
     $('pause').textContent = paused ? 'Resume' : 'Pause';
-    for (const [id, value] of [['kind', s.kind], ['side', s.side], ['map', s.map], ['mode', s.mode]])
+    for (const [id, value] of [['kind', s.kind], ['side', s.side], ['squad', s.squad], ['map', s.map], ['mode', s.mode]])
       if (document.activeElement !== $(id)) $(id).value = value;
     if (document.activeElement !== $('tool') && s.tool !== 'building') $('tool').value = s.tool;
     if (s.tool !== 'building') $('building').value = '';

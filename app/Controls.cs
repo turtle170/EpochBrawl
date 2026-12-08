@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
@@ -63,8 +64,8 @@ internal static class Ui
     public static string Text(this JsonElement element, string key) => element.GetProperty(key).GetString() ?? "";
 }
 
-/// <summary>Left panel: who to place, for which side, and the map tools.</summary>
-internal sealed class Palette : ScrollViewer
+/// <summary>Left panel: one tab for who to place, one for shaping the map.</summary>
+internal sealed class Palette : TabControl
 {
     private static readonly (string Name, Color Color)[] SideColors =
     [
@@ -72,10 +73,14 @@ internal sealed class Palette : ScrollViewer
         ("Yellow", Color.FromRgb(250, 194, 46)), ("Green", Color.FromRgb(89, 204, 89)),
     ];
 
+    private static readonly int[] Squads = [1, 4, 9, 16, 25];
+
     private readonly EngineLink _link;
     private readonly StackPanel _fighters = new() { Spacing = 2 };
+    private readonly StackPanel _card = new() { Spacing = 3 };
     private readonly StackPanel _buildings = new() { Spacing = 2 };
     private readonly List<Button> _sides = [];
+    private readonly List<Button> _squads = [];
     private readonly Dictionary<string, Button> _tools = [];
     private readonly StackPanel _sidePanel = new();
     private readonly Button _remove;
@@ -84,51 +89,67 @@ internal sealed class Palette : ScrollViewer
     private int _armedKind = -1;
     private DateTime _armedUntil;
     private string _notice = "";
+    private string _cardShown = "";
+
+    protected override Type StyleKeyOverride => typeof(TabControl);
 
     public Palette(EngineLink link)
     {
         _link = link;
-        Width = 190;
-
-        var stack = new StackPanel { Margin = new Thickness(10, 0, 10, 10), Spacing = 2 };
-        stack.Children.Add(Ui.Heading("Fighters (keys 1-8)"));
-        stack.Children.Add(_fighters);
-        stack.Children.Add(_problem);
-        stack.Children.Add(Ui.Button("Import character…", () => PickFolder("Choose a character folder", "import"),
-            "A folder with character.json and sprite.png. Importing again updates it."));
-        stack.Children.Add(Ui.Button("New character files…", () => PickFolder("Where should the starter folder go?", "example"),
-            "Writes an example character you can edit"));
-        _remove = Ui.Button("Remove this character", Remove, "Your own folder and what it learned are kept");
-        _remove.IsVisible = false;
-        stack.Children.Add(_remove);
+        Width = 232;
 
         var swatches = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
         for (var i = 0; i < SideColors.Length; i++)
         {
             var side = i;
-            var button = new Button
-            {
-                Width = 38,
-                Height = 30,
-                Content = new Border { Width = 18, Height = 18, Background = new SolidColorBrush(SideColors[i].Color) },
-                HorizontalContentAlignment = HorizontalAlignment.Center,
-                Padding = new Thickness(0),
-            };
-            AutomationProperties.SetName(button, SideColors[i].Name + " side");
-            ToolTip.SetTip(button, SideColors[i].Name);
-            button.Click += (_, _) => _link.Send("side", ("side", side));
+            var button = Small(new Border { Width = 18, Height = 18, Background = new SolidColorBrush(SideColors[i].Color) },
+                SideColors[i].Name + " side", () => _link.Send("side", ("side", side)));
             _sides.Add(button);
             swatches.Children.Add(button);
         }
 
         _sidePanel.Children.Add(Ui.Heading("Side"));
         _sidePanel.Children.Add(swatches);
-        stack.Children.Add(_sidePanel);
 
-        stack.Children.Add(Ui.Heading("Tools"));
+        var squads = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
+        foreach (var size in Squads)
+        {
+            var button = Small(new TextBlock { Text = $"{size}" }, $"Place {size} per click", () => _link.Send("squad", ("size", size)));
+            _squads.Add(button);
+            squads.Children.Add(button);
+        }
+
+        var characters = new StackPanel { Spacing = 2 };
+        characters.Children.Add(Ui.Button("Import character…", () => PickFolder("Choose a character folder", "import"),
+            "A folder with character.json and sprite.png. Importing again updates it."));
+        characters.Children.Add(Ui.Button("New character files…", () => PickFolder("Where should the starter folder go?", "example"),
+            "Writes an example character you can edit"));
+        _remove = Ui.Button("Remove this character", Remove, "Your own folder and what it learned are kept");
+        _remove.IsVisible = false;
+        characters.Children.Add(_remove);
+
+        var fighters = new StackPanel { Margin = new Thickness(10, 0, 14, 10), Spacing = 2 };
+        fighters.Children.Add(_sidePanel);
+        fighters.Children.Add(Ui.Heading("Fighters per click"));
+        fighters.Children.Add(squads);
+        fighters.Children.Add(Ui.Heading("Fighter (keys 1-8)"));
+        fighters.Children.Add(_fighters);
+        fighters.Children.Add(_problem);
+        fighters.Children.Add(new Border
+        {
+            BorderBrush = Brushes.Gray,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(10, 8),
+            Margin = new Thickness(0, 8),
+            Child = _card,
+        });
+        fighters.Children.Add(new Expander { Header = "Your characters", Content = characters, HorizontalAlignment = HorizontalAlignment.Stretch });
+
+        var map = new StackPanel { Margin = new Thickness(10, 0, 14, 10), Spacing = 2 };
+        map.Children.Add(Ui.Heading("Tools"));
         foreach (var (tool, label, help) in new[]
         {
-            ("fighter", "Place fighters", "Click or drag on the map"),
             ("wall", "Paint walls", "Drag to build a wall"),
             ("water", "Paint water", "Water cannot be walked through"),
             ("erase", "Erase", "Removes fighters, walls, water and buildings"),
@@ -137,19 +158,46 @@ internal sealed class Palette : ScrollViewer
             var name = tool;
             var button = Ui.Button(label, () => _link.Send("tool", ("tool", name)), help);
             _tools[tool] = button;
-            stack.Children.Add(button);
+            map.Children.Add(button);
         }
 
-        stack.Children.Add(Ui.Heading("Buildings"));
-        stack.Children.Add(_buildings);
-        stack.Children.Add(new TextBlock
+        map.Children.Add(Ui.Heading("Buildings"));
+        map.Children.Add(_buildings);
+        map.Children.Add(new TextBlock
         {
-            Text = "Right-drag moves the view.\nScroll zooms.",
+            Text = "Right-drag moves the view. Scroll zooms.",
+            TextWrapping = TextWrapping.Wrap,
             Opacity = 0.6,
-            FontSize = 11,
+            FontSize = 12,
             Margin = new Thickness(0, 10, 0, 0),
         });
-        Content = stack;
+
+        var fightersTab = new TabItem { Header = "Fighters", FontSize = 16, Content = new ScrollViewer { Content = fighters, FontSize = 14 } };
+        var mapTab = new TabItem { Header = "Map", FontSize = 16, Content = new ScrollViewer { Content = map, FontSize = 14 } };
+        Items.Add(fightersTab);
+        Items.Add(mapTab);
+        SelectionChanged += (_, e) =>
+        {
+            // Coming back to the fighters means placing fighters again.
+            if (e.Source == this && SelectedIndex == 0) _link.Send("tool", ("tool", "fighter"));
+        };
+    }
+
+    private static Button Small(Control content, string name, Action click)
+    {
+        var button = new Button
+        {
+            Width = 36,
+            Height = 30,
+            Content = content,
+            HorizontalContentAlignment = HorizontalAlignment.Center,
+            VerticalContentAlignment = VerticalAlignment.Center,
+            Padding = new Thickness(0),
+        };
+        AutomationProperties.SetName(button, name);
+        ToolTip.SetTip(button, name);
+        button.Click += (_, _) => click();
+        return button;
     }
 
     private async void PickFolder(string title, string command)
@@ -183,6 +231,47 @@ internal sealed class Palette : ScrollViewer
         _remove.Content = "Press again to remove";
     }
 
+    /// <summary>The selected fighter's numbers and moves.</summary>
+    private void ShowCard(JsonElement type)
+    {
+        var generation = type.TryGetProperty("generation", out var g) ? g.GetInt64() : 0;
+        var key = type.Text("name") + generation + type.GetProperty("moves").GetRawText();
+        if (key == _cardShown) return;
+        _cardShown = key;
+        _card.Children.Clear();
+        _card.Children.Add(new TextBlock { Text = type.Text("name"), FontWeight = FontWeight.SemiBold, TextWrapping = TextWrapping.Wrap });
+        _card.Children.Add(Faint($"{type.GetProperty("hp").GetDouble():0} health · speed {type.GetProperty("speed").GetDouble():0.#}"
+            + (generation > 0 ? $" · generation {generation}" : "")));
+        foreach (var move in type.GetProperty("moves").EnumerateArray())
+        {
+            var role = move.Text("role");
+            var kind = move.Text("kind") switch
+            {
+                "projectile" => "shot",
+                "dash" => "charge",
+                "burst" => "all around",
+                var other => other,
+            };
+            var amount = $"{move.GetProperty("power").GetDouble():0.#}";
+            if (move.GetProperty("count").GetInt32() is > 1 and var count) amount = $"{count} × {amount}";
+            var when = role switch
+            {
+                "Special" => "full meter",
+                "M1" => "chain of 3",
+                _ => $"every {move.GetProperty("cooldown").GetDouble():0.#} s",
+            };
+            _card.Children.Add(new TextBlock
+            {
+                Text = $"{role} · {move.Text("name")}",
+                Margin = new Thickness(0, 5, 0, 0),
+                TextWrapping = TextWrapping.Wrap,
+            });
+            _card.Children.Add(Faint($"{kind}, {amount} {(kind == "heal" ? "healed" : "damage")}, {when}"));
+        }
+    }
+
+    private static TextBlock Faint(string text) => new() { Text = text, FontSize = 12, Opacity = 0.65, TextWrapping = TextWrapping.Wrap };
+
     public void Update(JsonElement state)
     {
         if (state.Text("notice") is { Length: > 0 } notice && notice != _notice)
@@ -197,7 +286,15 @@ internal sealed class Palette : ScrollViewer
         while (_fighters.Children.Count < types.GetArrayLength())
         {
             var kind = _fighters.Children.Count;
-            _fighters.Children.Add(Ui.Button("", () => _link.Send("select", ("kind", kind))));
+            var row = new DockPanel();
+            var count = new TextBlock { Opacity = 0.75, Margin = new Thickness(6, 0, 0, 0) };
+            DockPanel.SetDock(count, Dock.Right);
+            row.Children.Add(count);
+            row.Children.Add(new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis });
+            var button = Ui.Button("", () => _link.Send("select", ("kind", kind)));
+            button.Content = row;
+            button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            _fighters.Children.Add(button);
         }
 
         var tool = state.Text("tool");
@@ -206,17 +303,20 @@ internal sealed class Palette : ScrollViewer
         foreach (var type in types.EnumerateArray())
         {
             var button = (Button)_fighters.Children[index];
+            var row = (DockPanel)button.Content!;
             var count = type.GetProperty("count").GetInt32();
-            var generation = type.TryGetProperty("generation", out var g) ? g.GetInt32() : 0;
             var broken = type.GetProperty("problem").ValueKind == JsonValueKind.String;
-            var text = (broken ? "⚠ " : "") + type.Text("name") + (count > 0 ? $"  ×{count}" : "") + (generation > 0 ? $"  · gen {generation}" : "");
-            if (!Equals(button.Content, text)) button.Content = text;
+            var name = (broken ? "⚠ " : "") + type.Text("name");
+            ((TextBlock)row.Children[0]).Text = count > 0 ? $"×{count}" : "";
+            ((TextBlock)row.Children[1]).Text = name;
+            AutomationProperties.SetName(button, count > 0 ? $"{name}, {count} on the field" : name);
             Ui.Select(button, tool == "fighter" && index == selected);
             index++;
         }
 
         _selected = selected;
         var current = types[selected];
+        ShowCard(current);
         _remove.IsVisible = current.GetProperty("custom").GetBoolean();
         if (_armedKind != selected || DateTime.UtcNow >= _armedUntil) _remove.Content = "Remove this character";
         var problem = current.GetProperty("problem");
@@ -236,6 +336,7 @@ internal sealed class Palette : ScrollViewer
             Ui.Select((Button)_buildings.Children[i], tool == "building" && state.GetProperty("building").GetInt32() == i);
         foreach (var (name, button) in _tools) Ui.Select(button, tool == name);
         for (var i = 0; i < _sides.Count; i++) Ui.Select(_sides[i], state.GetProperty("side").GetInt32() == i);
+        for (var i = 0; i < _squads.Count; i++) Ui.Select(_squads[i], state.GetProperty("squad").GetInt32() == Squads[i]);
         _sidePanel.IsVisible = state.Text("mode") == "sandbox";
     }
 }
@@ -256,7 +357,11 @@ internal sealed class TopBar : Border
     private readonly CheckBox _browser = new() { Content = "Browser play", VerticalAlignment = VerticalAlignment.Center };
     private readonly Button _open;
     private string _url = "";
-    private readonly TextBlock _status = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0) };
+    /// <summary>The score and messages; the window puts it under the battlefield.</summary>
+    public TextBlock Status { get; } = new() { Margin = new Thickness(10, 5), TextWrapping = TextWrapping.Wrap };
+
+    /// <summary>Shows or hides the learning panel.</summary>
+    public ToggleButton Learning { get; } = new() { Content = "Learning", IsChecked = true };
     private bool _updating;
     private bool _paused;
     private bool _muted;
@@ -292,8 +397,16 @@ internal sealed class TopBar : Border
         };
         _open = Ui.Button("Open", OpenBrowser, "Open the game's private link in your browser");
 
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
-        row.Children.AddRange([_mode, _map, _start, _pause, _speed, _mute, clear, _browser, _open, _status]);
+        ToolTip.SetTip(Learning, "Show or hide the learning panel (L)");
+        // The battle's controls on the left, everything else on the right.
+        var left = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        left.Children.AddRange([_mode, _map, _start, _pause, _speed]);
+        var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, HorizontalAlignment = HorizontalAlignment.Right };
+        right.Children.AddRange([clear, _mute, _browser, _open, Learning]);
+        var row = new DockPanel { LastChildFill = true };
+        DockPanel.SetDock(left, Dock.Left);
+        row.Children.Add(left);
+        row.Children.Add(right);
         Child = row;
     }
 
@@ -340,6 +453,6 @@ internal sealed class TopBar : Border
         else if (score.Length == 0)
             score = team ? "Place a team on each half, then press Start" : "Click the map to place fighters";
         if (state.GetProperty("full").GetBoolean()) score += "   (field is full)";
-        _status.Text = _link.RecentError is { Length: > 0 } error ? error : score;
+        Status.Text = _link.RecentError is { Length: > 0 } error ? error : score;
     }
 }

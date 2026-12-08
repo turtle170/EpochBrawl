@@ -1,6 +1,6 @@
 //! The headless battle: fixed 30 Hz ticks, deterministic for a given seed.
 
-use crate::fighter::{FighterDef, Look, Move, MoveKind, SLOTS};
+use crate::fighter::{FighterDef, Look, Move, MoveKind, BASIC, SLOTS, SPECIAL};
 use crate::script::{self, Effect};
 use crate::world::{Cell, World, H, UNREACHABLE, W};
 
@@ -9,6 +9,17 @@ pub const TICK: f32 = 1.0 / 30.0;
 pub const DECIDE_TICKS: u64 = 6;
 pub const MAX_FIGHTERS: usize = 400;
 pub const SIDES: usize = 4;
+
+/// The hit of a combo that sets the victim free instead of stunning it.
+const COMBO_LIMIT: u8 = 5;
+/// Each further hit of a combo stuns this much as long as the one before.
+const COMBO_FADE: f32 = 0.8;
+/// Seconds a freed fighter cannot be stunned.
+const GUARD: f32 = 1.5;
+/// Damage of the third basic attack in a row.
+const FINISHER: f32 = 1.8;
+/// Seconds after the basic attack is ready again before the chain starts over.
+const CHAIN_WINDOW: f32 = 0.9;
 
 pub const MOVE_ACTIONS: usize = 8;
 pub const SLOT_ACTIONS: usize = SLOTS + 1;
@@ -55,6 +66,7 @@ struct Dash {
     left: f32,
     power: f32,
     block_damage: u8,
+    stun: f32,
 }
 
 #[derive(Clone)]
@@ -76,6 +88,17 @@ pub struct Fighter {
     /// Seconds left of the damage flash.
     pub hurt: f32,
     pub moving: bool,
+    /// Seconds left unable to move or act.
+    pub stun: f32,
+    /// Seconds left in which no hit can stun.
+    pub guard: f32,
+    /// Hits taken in the current combo.
+    pub combo: u8,
+    /// Which basic attack of the chain comes next: 0, 1 or 2.
+    pub chain: u8,
+    chain_left: f32,
+    /// 0 to 1; a full meter unlocks the special.
+    pub meter: f32,
     pub tally: Tally,
     dash: Option<Dash>,
     /// Where "take cover" is heading.
@@ -107,14 +130,15 @@ pub struct Projectile {
     pub z: i32,
     pub vx: f32,
     pub vy: f32,
-    left: f32,
-    power: f32,
-    block_damage: u8,
+    pub(crate) left: f32,
+    pub(crate) power: f32,
+    pub(crate) block_damage: u8,
+    pub(crate) stun: f32,
     /// Above zero the projectile is a bomb with this blast radius.
     pub radius: f32,
     pub look: Look,
-    side: u8,
-    owner: u32,
+    pub(crate) side: u8,
+    pub(crate) owner: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -128,6 +152,10 @@ pub enum EventKind {
     Hit,
     Death,
     Dash,
+    /// A move that hits all around its user.
+    Burst,
+    /// A special is being used.
+    Special,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -224,6 +252,12 @@ impl Sim {
             attacking: 0.0,
             hurt: 0.0,
             moving: false,
+            stun: 0.0,
+            guard: 0.0,
+            combo: 0,
+            chain: 0,
+            chain_left: 0.0,
+            meter: 0.0,
             tally: Tally::default(),
             dash: None,
             cover: None,
@@ -276,13 +310,13 @@ impl Sim {
 
     fn reaches(&self, i: usize, j: usize, m: &Move) -> bool {
         let (a, b) = (&self.fighters[i], &self.fighters[j]);
-        let reach = m.range + self.defs[a.kind].radius + self.defs[b.kind].radius;
+        let reach = m.reach() + self.defs[a.kind].radius + self.defs[b.kind].radius;
         if a.distance(b) > reach {
             return false;
         }
         match m.kind {
             // Hand to hand and charges stay on one floor.
-            MoveKind::Melee | MoveKind::Dash if a.z != b.z => false,
+            MoveKind::Melee | MoveKind::Dash | MoveKind::Burst if a.z != b.z => false,
             // Anything that breaks blocks may be aimed at someone behind them.
             _ => m.block_damage > 0 || self.world.line_of_sight(a.pos(), b.pos()),
         }
@@ -312,8 +346,8 @@ impl Sim {
     pub fn usable(&self, i: usize) -> u8 {
         let f = &self.fighters[i];
         let mut mask = 1;
-        for (slot, m) in self.defs[f.kind].moves.iter().take(SLOTS).enumerate() {
-            if f.cooldowns[slot] <= 0.0 && m.broken.get().is_none() && self.pick_target(i, m, target::NEAREST).is_some() {
+        for (slot, m) in self.defs[f.kind].all_moves() {
+            if (slot != SPECIAL || f.meter >= 1.0) && f.cooldowns[slot] <= 0.0 && m.broken.get().is_none() && self.pick_target(i, m, target::NEAREST).is_some() {
                 mask |= 1 << (slot + 1);
             }
         }
@@ -449,8 +483,8 @@ impl Sim {
         self.events.push(Event { kind, x: at.0, y: at.1, z: at.2, side, facing, radius });
     }
 
-    /// Reduce health. `by` is credited for the damage and the kill.
-    pub fn hurt(&mut self, i: usize, amount: f32, by: u32) {
+    /// Reduce health and stun for `stun` seconds. `by` is credited for the damage and the kill.
+    pub fn hurt(&mut self, i: usize, amount: f32, by: u32, stun: f32) {
         let armor = self.defs[self.fighters[i].kind].armor;
         let f = &mut self.fighters[i];
         if !f.alive() || amount <= 0.0 {
@@ -460,10 +494,21 @@ impl Sim {
         f.hp -= dealt;
         f.hurt = 0.15;
         f.tally.taken += dealt;
+        f.meter = (f.meter + dealt / 150.0).min(1.0);
+        if stun > 0.0 && f.guard <= 0.0 {
+            f.combo += 1;
+            if f.combo >= COMBO_LIMIT {
+                (f.stun, f.combo, f.guard) = (0.0, 0, GUARD);
+            } else {
+                f.stun = f.stun.max(stun * COMBO_FADE.powi(f.combo as i32 - 1));
+                f.dash = None;
+            }
+        }
         let (at, side, dead) = (f.pos(), f.side, !f.alive());
         if let Some(a) = self.index_of(by) {
             if self.fighters[a].side != side {
                 self.fighters[a].tally.dealt += dealt;
+                self.fighters[a].meter = (self.fighters[a].meter + dealt / 100.0).min(1.0);
                 if dead {
                     self.fighters[a].tally.kills += 1.0;
                 }
@@ -483,6 +528,7 @@ impl Sim {
         let (at, side) = (f.pos(), f.side);
         if let Some(a) = self.index_of(by) {
             self.fighters[a].tally.healed += healed;
+            self.fighters[a].meter = (self.fighters[a].meter + healed / 100.0).min(1.0);
         }
         self.event(EventKind::Heal, at, side, 1.0, 0.0);
     }
@@ -504,12 +550,17 @@ impl Sim {
     }
 
     /// Hurt every enemy of `side` near a point and break the blocks there.
-    pub fn explode(&mut self, at: (f32, f32, i32), radius: f32, power: f32, block_damage: u8, side: u8, owner: u32) {
+    pub fn explode(&mut self, at: (f32, f32, i32), radius: f32, power: f32, block_damage: u8, stun: f32, side: u8, owner: u32) {
         self.event(EventKind::Explosion, at, side, 1.0, radius);
+        self.blast(at, radius, power, block_damage, stun, side, owner);
+    }
+
+    /// The damage of an explosion or a burst, without its look.
+    fn blast(&mut self, at: (f32, f32, i32), radius: f32, power: f32, block_damage: u8, stun: f32, side: u8, owner: u32) {
         for j in 0..self.fighters.len() {
             let f = &self.fighters[j];
             if f.alive() && f.side != side && f.z == at.2 && (f.x - at.0).hypot(f.y - at.1) <= radius + self.defs[f.kind].radius {
-                self.hurt(j, power, owner);
+                self.hurt(j, power, owner, stun);
                 self.knock(j, (at.0, at.1), 0.5);
             }
         }
@@ -545,6 +596,7 @@ impl Sim {
             left: if bomb { length.min(m.range) } else { m.range + 1.0 },
             power: m.power,
             block_damage: m.block_damage,
+            stun: m.stun,
             radius: if bomb { m.radius.max(0.5) } else { 0.0 },
             look: m.look,
             side: f.side,
@@ -569,13 +621,33 @@ impl Sim {
                 match self.world.blocker(from, to) {
                     Some(cell) => self.damage_block(cell, m.block_damage),
                     None => {
-                        self.hurt(t, m.power, id);
+                        self.hurt(t, m.power, id, m.stun);
                         self.knock(t, (from.0, from.1), 0.25);
                     }
                 }
             }
-            MoveKind::Projectile | MoveKind::Explosion => self.shoot(i, (to.0, to.1), m),
+            MoveKind::Projectile => {
+                // A fan of `count` shots, centred on the target.
+                let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+                for n in 0..m.count.max(1) {
+                    let (sin, cos) = ((n as f32 - (m.count.max(1) - 1) as f32 / 2.0) * 0.16).sin_cos();
+                    self.shoot(i, (from.0 + dx * cos - dy * sin, from.1 + dx * sin + dy * cos), m);
+                }
+            }
+            MoveKind::Explosion => self.shoot(i, (to.0, to.1), m),
+            MoveKind::Heal if m.radius > 0.0 => {
+                for j in 0..self.fighters.len() {
+                    let f = &self.fighters[j];
+                    if f.side == side && f.z == from.2 && (f.x - from.0).hypot(f.y - from.1) <= m.radius + self.defs[f.kind].radius {
+                        self.heal(j, m.power, id);
+                    }
+                }
+            }
             MoveKind::Heal => self.heal(t, m.power, id),
+            MoveKind::Burst => {
+                self.event(EventKind::Burst, from, side, facing, m.radius);
+                self.blast(from, m.radius, m.power, m.block_damage, m.stun, side, id);
+            }
             MoveKind::Dash => {
                 let (dx, dy) = (to.0 - from.0, to.1 - from.1);
                 let length = dx.hypot(dy).max(0.01);
@@ -585,6 +657,7 @@ impl Sim {
                     left: m.range,
                     power: m.power,
                     block_damage: m.block_damage,
+                    stun: m.stun,
                 });
                 self.event(EventKind::Dash, from, side, facing, 0.0);
             }
@@ -593,25 +666,48 @@ impl Sim {
 
     fn try_move(&mut self, i: usize) {
         let f = &self.fighters[i];
-        let slot = f.action.slot as usize;
-        if slot == 0 || f.dash.is_some() || f.cooldowns[slot - 1] > 0.0 {
+        let Some(slot) = (f.action.slot as usize).checked_sub(1) else { return };
+        if f.stun > 0.0 || f.dash.is_some() || f.cooldowns[slot] > 0.0 || (slot == SPECIAL && f.meter < 1.0) {
             return;
         }
-        let Some(m) = self.defs[f.kind].moves.get(slot - 1).cloned() else { return };
+        let Some(mut m) = self.defs[f.kind].slot(slot).cloned() else { return };
         if m.broken.get().is_some() {
             return;
         }
         let Some(t) = self.pick_target(i, &m, f.action.target) else { return };
         let dx = self.fighters[t].x - self.fighters[i].x;
         let f = &mut self.fighters[i];
-        f.cooldowns[slot - 1] = m.cooldown;
+        let mut cooldown = m.cooldown;
+        let mut finisher = false;
+        if slot == BASIC {
+            if f.chain_left <= 0.0 {
+                f.chain = 0;
+            }
+            finisher = f.chain == 2;
+            if finisher {
+                m.power *= FINISHER;
+                m.stun = (m.stun * 2.0).min(1.2);
+                cooldown *= 2.0;
+            }
+            f.chain = (f.chain + 1) % 3;
+            f.chain_left = cooldown + CHAIN_WINDOW;
+        }
+        f.cooldowns[slot] = cooldown;
         f.attacking = 0.25;
         if dx.abs() > 0.05 {
             f.facing = dx.signum();
         }
+        let (at, side, facing) = (f.pos(), f.side, f.facing);
+        if slot == SPECIAL {
+            f.meter = 0.0;
+            self.event(EventKind::Special, at, side, facing, 0.0);
+        }
         match &m.script {
             Some(source) => self.perform_script(i, t, &m, source),
             None => self.perform(i, t, &m),
+        }
+        if finisher && m.kind == MoveKind::Melee {
+            self.knock(t, (at.0, at.1), 0.8);
         }
     }
 
@@ -657,7 +753,7 @@ impl Sim {
                     self.event(EventKind::Swing, from, side, facing, m.range);
                     match self.world.blocker(from, to) {
                         Some(cell) => self.damage_block(cell, std::mem::take(&mut blocks)),
-                        None => self.hurt(t, spend(damage), id),
+                        None => self.hurt(t, spend(damage), id, m.stun),
                     }
                 }
                 Effect::Shoot { damage, angle } => {
@@ -668,6 +764,7 @@ impl Sim {
                         kind: MoveKind::Projectile,
                         power: spend(damage),
                         block_damage: std::mem::take(&mut blocks),
+                        count: 1,
                         ..m.clone()
                     };
                     self.shoot(i, aim, &shot);
@@ -680,7 +777,7 @@ impl Sim {
                     let scale = (m.range / dx.hypot(dy).max(0.01)).min(1.0);
                     let at = (from.0 + dx * scale, from.1 + dy * scale, from.2);
                     let damage = spend(damage);
-                    self.explode(at, m.radius, damage, std::mem::take(&mut blocks), side, id);
+                    self.explode(at, m.radius, damage, std::mem::take(&mut blocks), m.stun, side, id);
                 }
                 Effect::Knock(distance) => self.knock(t, (from.0, from.1), distance.max(0.0).min(2.0)),
                 Effect::Dash(damage) => {
@@ -692,6 +789,7 @@ impl Sim {
                         left: m.range,
                         power: spend(damage),
                         block_damage: std::mem::take(&mut blocks),
+                        stun: m.stun,
                     });
                     self.event(EventKind::Dash, from, side, facing, 0.0);
                 }
@@ -716,7 +814,7 @@ impl Sim {
             f.alive() && f.side != side && f.z == z && (f.x - me.0).hypot(f.y - me.1) <= radius + self.defs[f.kind].radius + 0.25
         });
         if let Some(j) = hit {
-            self.hurt(j, dash.power, id);
+            self.hurt(j, dash.power, id, dash.stun);
             self.knock(j, from, 0.8);
             self.fighters[i].dash = None;
             return;
@@ -742,7 +840,7 @@ impl Sim {
                 }
                 if p.radius > 0.0 {
                     if wall || p.left <= 0.0 {
-                        self.explode((p.x, p.y, p.z), p.radius, p.power, p.block_damage, p.side, p.owner);
+                        self.explode((p.x, p.y, p.z), p.radius, p.power, p.block_damage, p.stun, p.side, p.owner);
                         return false;
                     }
                     continue;
@@ -755,7 +853,7 @@ impl Sim {
                     f.alive() && f.side != p.side && f.z == p.z && (f.x - p.x).hypot(f.y - p.y) <= self.defs[f.kind].radius + 0.15
                 });
                 if let Some(j) = hit {
-                    self.hurt(j, p.power, p.owner);
+                    self.hurt(j, p.power, p.owner, p.stun);
                     return false;
                 }
                 if p.left <= 0.0 {
@@ -807,7 +905,7 @@ impl Sim {
             if let Some(c) = below {
                 let floors = (cell.z - c.z) as f32;
                 self.fighters[i].z = c.z;
-                self.hurt(i, 8.0 * floors, 0);
+                self.hurt(i, 8.0 * floors, 0, 0.0);
                 continue;
             }
             let out = (1..6i32).find_map(|r| {
@@ -822,7 +920,7 @@ impl Sim {
                 }
                 None => {
                     let hp = self.fighters[i].hp;
-                    self.hurt(i, hp * 2.0, 0);
+                    self.hurt(i, hp * 2.0, 0, 0.0);
                 }
             }
         }
@@ -843,6 +941,15 @@ impl Sim {
             }
             f.attacking = (f.attacking - TICK).max(0.0);
             f.hurt = (f.hurt - TICK).max(0.0);
+            f.guard = (f.guard - TICK).max(0.0);
+            f.chain_left = (f.chain_left - TICK).max(0.0);
+            if f.stun > 0.0 {
+                f.stun = (f.stun - TICK).max(0.0);
+                if f.stun == 0.0 {
+                    f.combo = 0;
+                }
+                continue;
+            }
             if let Some(dash) = f.dash {
                 self.dash_step(i, dash);
                 continue;
@@ -951,7 +1058,7 @@ mod tests {
         for y in 0..12 {
             sim.world.set_wall(Cell::new(8, y, 0), WALL_HP);
         }
-        let arrow = sim.defs[2].moves[0].clone();
+        let arrow = sim.defs[2].basic.clone();
         sim.shoot(0, (11.5, 5.5), &arrow);
         for _ in 0..60 {
             sim.step();
@@ -967,7 +1074,7 @@ mod tests {
         for y in 0..12 {
             sim.world.set_wall(Cell::new(8, y, 0), WALL_HP);
         }
-        sim.explode((7.5, 5.5, 0), 1.7, 26.0, 12, 0, 0);
+        sim.explode((7.5, 5.5, 0), 1.7, 26.0, 12, 0.5, 0, 0);
         assert_eq!(sim.world.wall(Cell::new(8, 5, 0)), 0);
         assert!(sim.events.iter().any(|e| e.kind == EventKind::Break));
     }
@@ -1044,7 +1151,115 @@ mod tests {
     fn a_failing_script_switches_its_move_off() {
         let sim = scripted_move(MoveKind::Melee, "return function() while true do end end");
         assert!(sim.defs[0].moves[0].broken.get().unwrap().contains("too long"));
-        assert_eq!(sim.usable(0), 1, "only doing nothing is left");
+        assert_eq!(sim.usable(0) & 0b10, 0, "the broken skill is off");
+    }
+
+    /// A swordsman on each side, within arm's reach.
+    fn face_off() -> Sim {
+        let mut sim = Sim::new(roster(), 1);
+        sim.spawn(0, 0, 10.5, 10.5).unwrap();
+        sim.spawn(0, 1, 11.5, 10.5).unwrap();
+        sim
+    }
+
+    fn use_slot(sim: &mut Sim, i: usize, slot: usize) {
+        sim.act(i, Action { movement: movement::STAY, slot: slot as u8 + 1, target: target::NEAREST });
+        sim.step();
+        sim.act(i, Action::default());
+    }
+
+    #[test]
+    fn a_stunned_fighter_can_neither_move_nor_hit() {
+        let mut sim = face_off();
+        let id = sim.fighters[0].id;
+        sim.hurt(1, 1.0, id, 0.5);
+        sim.act(1, Action { movement: movement::RETREAT, slot: BASIC as u8 + 1, target: target::NEAREST });
+        let at = sim.fighters[1].x;
+        sim.step();
+        assert_eq!(sim.fighters[0].hp, sim.defs[0].hp);
+        assert!((sim.fighters[1].x - at).abs() < 0.2, "only the push from standing too close");
+        run(&mut sim, 1.0);
+        assert!(sim.fighters[0].hp < sim.defs[0].hp, "free again afterwards");
+    }
+
+    #[test]
+    fn combos_cannot_lock_a_fighter() {
+        let mut sim = face_off();
+        let mut stuns = Vec::new();
+        for _ in 0..COMBO_LIMIT {
+            sim.fighters[1].stun = 0.0;
+            sim.hurt(1, 1.0, 0, 1.0);
+            stuns.push(sim.fighters[1].stun);
+        }
+        assert!(stuns[..4].windows(2).all(|w| w[1] < w[0]), "each hit stuns less: {stuns:?}");
+        assert_eq!(stuns[4], 0.0, "the fifth frees the victim");
+        sim.hurt(1, 1.0, 0, 1.0);
+        assert_eq!(sim.fighters[1].stun, 0.0, "guarded");
+        run(&mut sim, GUARD + 0.1);
+        sim.hurt(1, 1.0, 0, 1.0);
+        assert!(sim.fighters[1].stun > 0.0, "and the guard wears off");
+    }
+
+    #[test]
+    fn a_hit_cancels_a_charge() {
+        let mut sim = face_off();
+        sim.fighters[1].x = 14.0;
+        use_slot(&mut sim, 0, 0);
+        assert!(sim.fighters[0].dash.is_some());
+        sim.hurt(0, 1.0, 0, 0.4);
+        assert!(sim.fighters[0].dash.is_none());
+    }
+
+    #[test]
+    fn the_third_basic_attack_hits_harder() {
+        let mut sim = face_off();
+        let mut hits = Vec::new();
+        for _ in 0..4 {
+            let before = sim.fighters[1].hp;
+            use_slot(&mut sim, 0, BASIC);
+            hits.push(before - sim.fighters[1].hp);
+            sim.fighters[0].cooldowns = [0.0; SLOTS];
+            sim.fighters[1].x = sim.fighters[0].x + 1.0;
+        }
+        assert!(hits[0] > 0.0 && hits[1] == hits[0] && hits[3] == hits[0], "{hits:?}");
+        assert!((hits[2] - hits[0] * FINISHER).abs() < 0.01, "{hits:?}");
+    }
+
+    #[test]
+    fn the_special_needs_a_full_meter_and_empties_it() {
+        let mut sim = face_off();
+        let bit = 1 << (SPECIAL + 1);
+        assert_eq!(sim.usable(0) & bit, 0);
+        use_slot(&mut sim, 0, SPECIAL);
+        assert_eq!(sim.fighters[1].hp, sim.defs[0].hp, "not charged yet");
+        use_slot(&mut sim, 0, BASIC);
+        assert!(sim.fighters[0].meter > 0.0 && sim.fighters[1].meter > 0.0, "both sides charge");
+        sim.fighters[0].meter = 1.0;
+        assert_eq!(sim.usable(0) & bit, bit);
+        let before = sim.fighters[1].hp;
+        use_slot(&mut sim, 0, SPECIAL);
+        assert!(sim.fighters[1].hp < before);
+        assert!(sim.events.iter().any(|e| e.kind == EventKind::Special));
+        assert!(sim.fighters[0].meter < 1.0);
+    }
+
+    #[test]
+    fn every_built_in_move_can_be_used() {
+        for (kind, def) in roster().iter().enumerate() {
+            for (slot, m) in def.all_moves() {
+                let mut sim = Sim::new(roster(), 1);
+                sim.spawn(kind, 0, 10.5, 10.5).unwrap();
+                sim.spawn(1, u8::from(!m.heals()), 11.5, 10.5).unwrap();
+                sim.fighters[1].hp = 40.0;
+                sim.fighters[0].meter = 1.0;
+                use_slot(&mut sim, 0, slot);
+                for _ in 0..45 {
+                    sim.step();
+                }
+                let changed = (sim.fighters.len() > 1 && sim.fighters[1].hp != 40.0) || sim.sides()[1] == 0 && !m.heals();
+                assert!(changed, "{}: {} did nothing", def.name, m.name);
+            }
+        }
     }
 
     #[test]

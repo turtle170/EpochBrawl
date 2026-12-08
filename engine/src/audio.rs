@@ -38,6 +38,8 @@ fn index(kind: EventKind) -> usize {
         EventKind::Hit => 6,
         EventKind::Death => 7,
         EventKind::Dash => 8,
+        EventKind::Burst => 0,
+        EventKind::Special => 8,
     }
 }
 

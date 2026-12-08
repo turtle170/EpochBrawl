@@ -15,8 +15,8 @@ const MAX_HEAD: usize = 8 * 1024;
 const MAX_BODY: usize = 4 * 1024;
 const PAGE: &str = include_str!("web.html");
 /// Game controls only. Nothing that touches files or settings.
-const ALLOWED: [&str; 13] =
-    ["pointer", "zoom", "tool", "select", "side", "building", "pause", "mute", "speed", "mode", "map", "clear", "start"];
+const ALLOWED: [&str; 14] =
+    ["pointer", "zoom", "tool", "select", "side", "squad", "building", "pause", "mute", "speed", "mode", "map", "clear", "start"];
 
 struct Picture {
     number: u64,

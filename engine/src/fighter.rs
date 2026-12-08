@@ -1,10 +1,16 @@
-//! Fighters are data: stats and up to four moves. Built-in and player-made ones use the same shape.
+//! Fighters are data: stats, a basic attack, up to four skills and a special. Built-in and
+//! player-made ones use the same shape.
 
 use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
-pub const SLOTS: usize = 4;
+/// Most skills a fighter can have.
+pub const SKILLS: usize = 4;
+/// Where the basic attack and the special sit among a fighter's moves, after the skills.
+pub const BASIC: usize = SKILLS;
+pub const SPECIAL: usize = SKILLS + 1;
+pub const SLOTS: usize = SKILLS + 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -14,6 +20,8 @@ pub enum MoveKind {
     Heal,
     Explosion,
     Dash,
+    /// Hits everyone around the user.
+    Burst,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +46,12 @@ pub struct Move {
     pub radius: f32,
     #[serde(default)]
     pub block_damage: u8,
+    /// Seconds a hit leaves its victim unable to move or act.
+    #[serde(default = "default_stun")]
+    pub stun: f32,
+    /// Projectiles fired at once, in a fan.
+    #[serde(default = "one")]
+    pub count: u8,
     #[serde(default)]
     pub look: Look,
     /// Luau source that carries the move out within the limits above.
@@ -52,6 +66,30 @@ impl Move {
     pub fn heals(&self) -> bool {
         self.kind == MoveKind::Heal
     }
+
+    /// How far from the user the move can touch someone.
+    pub fn reach(&self) -> f32 {
+        // Bursts and area heals happen around the user, so their radius is their reach.
+        if self.kind == MoveKind::Burst || (self.heals() && self.radius > 0.0) { self.radius } else { self.range }
+    }
+}
+
+fn default_stun() -> f32 {
+    0.35
+}
+
+fn one() -> u8 {
+    1
+}
+
+/// What a character gets when its folder names no basic attack.
+fn default_basic() -> Move {
+    Move { stun: 0.3, ..mv("Punch", MoveKind::Melee, 1.1, 0.6, 6.0, 1) }
+}
+
+/// What a character gets when its folder names no special.
+fn default_special() -> Move {
+    Move { radius: 2.0, stun: 0.8, ..mv("Burst", MoveKind::Burst, 2.0, 9.0, 28.0, 3) }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -69,7 +107,12 @@ pub struct FighterDef {
     /// Row of the sprite atlas.
     #[serde(default, skip)]
     pub row: u32,
+    #[serde(default = "default_basic")]
+    pub basic: Move,
+    /// The skills.
     pub moves: Vec<Move>,
+    #[serde(default = "default_special")]
+    pub special: Move,
 }
 
 fn default_radius() -> f32 {
@@ -82,82 +125,175 @@ fn limit(value: f32, low: f32, high: f32) -> f32 {
 }
 
 impl FighterDef {
+    /// The move in a slot: skills first, then the basic attack and the special.
+    pub fn slot(&self, slot: usize) -> Option<&Move> {
+        match slot {
+            BASIC => Some(&self.basic),
+            SPECIAL => Some(&self.special),
+            _ if slot < SKILLS => self.moves.get(slot),
+            _ => None,
+        }
+    }
+
+    /// Every move with its slot.
+    pub fn all_moves(&self) -> impl Iterator<Item = (usize, &Move)> {
+        (0..SLOTS).filter_map(|s| self.slot(s).map(|m| (s, m)))
+    }
+
+    pub fn all_moves_mut(&mut self) -> impl Iterator<Item = &mut Move> {
+        std::iter::once(&mut self.basic).chain(&mut self.moves).chain(std::iter::once(&mut self.special))
+    }
+
     /// Force every number into the range the game allows. Applied to anything a player made.
     pub fn sanitize(&mut self) -> Result<(), String> {
         self.name = self.name.chars().filter(|c| !c.is_control()).take(32).collect::<String>().trim().to_string();
         if self.name.is_empty() {
             return Err("a character needs a name".into());
         }
-        if self.moves.is_empty() || self.moves.len() > SLOTS {
-            return Err(format!("a character needs 1 to {SLOTS} moves, found {}", self.moves.len()));
+        if self.moves.is_empty() || self.moves.len() > SKILLS {
+            return Err(format!("a character needs 1 to {SKILLS} skills, found {}", self.moves.len()));
         }
         self.hp = limit(self.hp, 10.0, 400.0);
         self.speed = limit(self.speed, 0.5, 7.0);
         self.radius = limit(self.radius, 0.2, 0.6);
         self.armor = limit(self.armor, 0.0, 0.5);
-        for m in &mut self.moves {
+        for m in self.all_moves_mut() {
             m.name = m.name.chars().filter(|c| !c.is_control()).take(32).collect();
             m.range = limit(m.range, 0.5, 14.0);
             m.cooldown = limit(m.cooldown, 0.3, 20.0);
             m.power = limit(m.power, 0.0, 60.0);
-            m.radius = limit(m.radius, 0.0, 3.0);
+            m.radius = limit(m.radius, 0.0, 4.0);
             m.block_damage = m.block_damage.min(12);
+            m.stun = limit(m.stun, 0.0, 1.2);
+            m.count = m.count.clamp(1, 12);
+            // A fan shares a ceiling, or twelve shots would hit like twelve moves.
+            if m.count > 1 {
+                m.power = m.power.min(120.0 / m.count as f32);
+            }
         }
         Ok(())
     }
 }
 
 fn mv(name: &str, kind: MoveKind, range: f32, cooldown: f32, power: f32, block_damage: u8) -> Move {
-    Move { name: name.into(), kind, range, cooldown, power, radius: 0.0, block_damage, look: Look::Arrow, script: None, broken: Default::default() }
+    Move {
+        name: name.into(),
+        kind,
+        range,
+        cooldown,
+        power,
+        radius: 0.0,
+        block_damage,
+        stun: default_stun(),
+        count: 1,
+        look: Look::Arrow,
+        script: None,
+        broken: Default::default(),
+    }
 }
 
 /// The eight built-in fighters, in atlas row order.
 pub fn roster() -> Vec<FighterDef> {
     use MoveKind::*;
-    let def = |row: u32, name: &str, hp: f32, speed: f32, radius: f32, armor: f32, moves: Vec<Move>| FighterDef {
-        name: name.into(),
-        hp,
-        speed,
-        radius,
-        armor,
-        row,
-        moves,
+    let def = |row: u32, name: &str, hp: f32, speed: f32, radius: f32, armor: f32, basic: Move, moves: Vec<Move>, special: Move| {
+        FighterDef { name: name.into(), hp, speed, radius, armor, row, basic, moves, special }
     };
+    // A move with its stun; a burst or area heal with its radius.
+    let stun = |stun: f32, m: Move| Move { stun, ..m };
+    let around = |name: &str, kind: MoveKind, radius: f32, cooldown: f32, power: f32, block_damage: u8, stun: f32| Move {
+        radius,
+        stun,
+        ..mv(name, kind, radius, cooldown, power, block_damage)
+    };
+    let arrow = |m: Move| Move { look: Look::Arrow, ..m };
+    let shot = |m: Move| Move { look: Look::Shot, ..m };
+    let star = |m: Move| Move { look: Look::Shuriken, ..m };
     vec![
-        def(0, "Swordsman", 115.0, 3.2, 0.35, 0.1, vec![
-            mv("Slash", Melee, 1.2, 0.8, 17.0, 2),
-            mv("Lunge", Dash, 3.5, 4.0, 15.0, 2),
-        ]),
-        def(1, "Spear & Shield", 130.0, 2.7, 0.4, 0.3, vec![
-            mv("Thrust", Melee, 2.1, 1.0, 15.0, 1),
-            mv("Shield bash", Melee, 1.1, 3.0, 9.0, 2),
-        ]),
-        def(2, "Archer", 70.0, 3.1, 0.35, 0.0, vec![
-            mv("Arrow", Projectile, 9.5, 1.4, 15.0, 0),
-            mv("Knife", Melee, 1.0, 1.0, 8.0, 1),
-        ]),
-        def(3, "Musketeer", 80.0, 2.7, 0.35, 0.0, vec![
-            Move { look: Look::Shot, ..mv("Musket", Projectile, 11.0, 3.6, 42.0, 4) },
-            mv("Bayonet", Melee, 1.4, 1.2, 11.0, 1),
-        ]),
-        def(4, "Cavalry", 155.0, 4.6, 0.55, 0.1, vec![
-            mv("Charge", Dash, 6.5, 5.0, 30.0, 6),
-            mv("Sabre", Melee, 1.4, 1.1, 14.0, 2),
-        ]),
-        def(5, "Ninja", 70.0, 4.4, 0.32, 0.0, vec![
-            Move { look: Look::Shuriken, ..mv("Shuriken", Projectile, 5.5, 1.0, 8.0, 0) },
-            mv("Strike", Melee, 1.0, 0.5, 11.0, 1),
-            mv("Flicker", Dash, 4.0, 4.0, 10.0, 0),
-        ]),
-        def(6, "Healer", 75.0, 3.0, 0.35, 0.0, vec![
-            mv("Mend", Heal, 6.0, 1.6, 20.0, 0),
-            mv("Staff", Melee, 1.2, 1.0, 7.0, 1),
-        ]),
-        def(7, "Bomber", 85.0, 2.8, 0.38, 0.0, vec![
-            Move { radius: 1.7, ..mv("Bomb", Explosion, 6.5, 3.0, 26.0, 12) },
-            mv("Kick", Melee, 1.0, 1.2, 7.0, 1),
-        ]),
+        def(
+            0, "Swordsman", 115.0, 3.2, 0.35, 0.1,
+            stun(0.3, mv("Slash", Melee, 1.2, 0.5, 11.0, 2)),
+            vec![
+                stun(0.45, mv("Lunge", Dash, 3.5, 4.0, 15.0, 2)),
+                stun(0.8, mv("Rising cut", Melee, 1.3, 5.0, 18.0, 2)),
+            ],
+            around("Whirlwind", Burst, 2.2, 8.0, 34.0, 3, 0.8),
+        ),
+        def(
+            1, "Spear & Shield", 130.0, 2.7, 0.4, 0.3,
+            stun(0.3, mv("Thrust", Melee, 2.1, 0.6, 9.5, 1)),
+            vec![
+                stun(0.8, mv("Shield bash", Melee, 1.1, 3.0, 9.0, 2)),
+                around("Sweep", Burst, 2.2, 6.0, 14.0, 1, 0.4),
+            ],
+            stun(1.0, mv("Phalanx rush", Dash, 6.0, 8.0, 38.0, 8)),
+        ),
+        def(
+            2, "Archer", 70.0, 3.1, 0.35, 0.0,
+            stun(0.25, arrow(mv("Arrow", Projectile, 9.5, 0.9, 10.0, 0))),
+            vec![
+                stun(0.4, mv("Knife", Melee, 1.0, 1.5, 8.0, 1)),
+                stun(1.0, arrow(mv("Pinning shot", Projectile, 9.0, 6.0, 12.0, 0))),
+            ],
+            Move { count: 7, ..stun(0.4, arrow(mv("Volley", Projectile, 9.5, 8.0, 10.0, 0))) },
+        ),
+        def(
+            3, "Musketeer", 72.0, 2.7, 0.35, 0.0,
+            stun(0.3, mv("Bayonet", Melee, 1.4, 0.6, 6.0, 1)),
+            vec![
+                stun(0.6, shot(mv("Musket", Projectile, 11.0, 3.6, 42.0, 4))),
+                Move { count: 5, ..stun(0.4, shot(mv("Buckshot", Projectile, 4.0, 6.0, 7.0, 1))) },
+            ],
+            stun(1.0, shot(mv("Deadeye", Projectile, 14.0, 10.0, 48.0, 12))),
+        ),
+        def(
+            4, "Cavalry", 155.0, 4.6, 0.55, 0.1,
+            stun(0.3, mv("Sabre", Melee, 1.4, 0.65, 9.0, 2)),
+            vec![
+                stun(0.7, mv("Charge", Dash, 6.5, 5.0, 30.0, 6)),
+                around("Trample", Burst, 1.7, 6.0, 14.0, 2, 0.5),
+            ],
+            stun(1.0, mv("Stampede", Dash, 11.0, 10.0, 48.0, 12)),
+        ),
+        def(
+            5, "Ninja", 85.0, 4.4, 0.32, 0.0,
+            stun(0.25, mv("Strike", Melee, 1.0, 0.4, 9.0, 1)),
+            vec![
+                stun(0.2, star(mv("Shuriken", Projectile, 5.5, 1.0, 8.0, 0))),
+                stun(0.4, mv("Flicker", Dash, 4.0, 4.0, 10.0, 0)),
+                around("Smoke bomb", Burst, 2.0, 9.0, 4.0, 0, 1.0),
+            ],
+            Move { count: 12, ..stun(0.3, star(mv("Thousand blades", Projectile, 6.0, 9.0, 6.0, 0))) },
+        ),
+        def(
+            6, "Healer", 75.0, 3.0, 0.35, 0.0,
+            stun(0.3, mv("Staff", Melee, 1.2, 0.6, 4.5, 1)),
+            vec![
+                mv("Mend", Heal, 6.0, 1.6, 20.0, 0),
+                around("Ward", Burst, 2.2, 8.0, 6.0, 0, 0.8),
+            ],
+            around("Sanctuary", Heal, 4.0, 12.0, 35.0, 0, 0.0),
+        ),
+        def(
+            7, "Bomber", 85.0, 2.8, 0.38, 0.0,
+            stun(0.3, mv("Kick", Melee, 1.0, 0.6, 4.0, 1)),
+            vec![
+                Move { radius: 1.7, ..stun(0.6, mv("Bomb", Explosion, 6.5, 3.0, 26.0, 12)) },
+                Move { radius: 1.0, ..stun(0.8, mv("Firecracker", Explosion, 4.5, 4.0, 10.0, 2)) },
+            ],
+            Move { radius: 3.0, ..stun(1.0, mv("The big one", Explosion, 7.0, 12.0, 55.0, 12)) },
+        ),
     ]
+}
+
+/// Where each move of a v0.1.0 fighter sits now, so what it learned about them follows them.
+/// Anything not built in kept its moves in the skill slots.
+pub fn v1_slots(name: &str) -> &'static [usize] {
+    match name {
+        "Swordsman" | "Spear & Shield" | "Archer" => &[BASIC, 0],
+        "Musketeer" | "Cavalry" | "Healer" | "Bomber" => &[0, BASIC],
+        "Ninja" => &[0, BASIC, 1],
+        _ => &[0, 1, 2, 3],
+    }
 }
 
 #[cfg(test)]

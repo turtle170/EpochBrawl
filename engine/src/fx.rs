@@ -110,6 +110,19 @@ impl Effects {
             }
             EventKind::Dash => self.burst(at(0.1), 6, [0.6, 0.52, 0.4], 0.14, 1.5),
             EventKind::Bow => {}
+            EventKind::Burst => {
+                // A ring of slashes and dust as wide as the move reaches.
+                for n in 0..8 {
+                    let (sin, cos) = (n as f32 * std::f32::consts::TAU / 8.0).sin_cos();
+                    let out = e.radius * 0.7;
+                    self.flip([e.x + cos * out, e.y + sin * out, base], 8, 0, 3, 1.4, 0.22, cos.signum());
+                    self.burst([e.x + cos * e.radius, e.y + sin * e.radius, base + 0.2], 3, [0.9, 0.93, 1.0], 0.12, 1.2);
+                }
+            }
+            EventKind::Special => {
+                self.flip([e.x, e.y - 0.05, base + 0.4], 8, 3, 2, 3.0, 0.25, 1.0);
+                self.burst(at(1.4), 22, [1.0, 0.82, 0.2], 0.16, 3.5);
+            }
         }
     }
 }

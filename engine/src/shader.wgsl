@@ -61,15 +61,18 @@ fn quad(vi: u32) -> vec2<f32> {
     return q[vi];
 }
 
-// Upright billboard anchored at its bottom centre. A negative width mirrors it.
+// Billboard anchored at its bottom centre. A negative width mirrors it; size.z turns it about its
+// middle, anticlockwise in radians.
 @vertex
 fn vs_sprite(@builtin(vertex_index) vi: u32, i: Inst) -> Out {
     let c = quad(vi);
     let w = abs(i.size.x);
     let h = i.size.y;
     var clip = project(i.pos);
-    clip.x += (c.x - 0.5) * w * cam.scale.x;
-    clip.y += c.y * h * cam.scale.y;
+    let local = (c - vec2<f32>(0.5)) * vec2<f32>(w, h);
+    let turn = vec2<f32>(cos(i.size.z), sin(i.size.z));
+    clip.x += (local.x * turn.x - local.y * turn.y) * cam.scale.x;
+    clip.y += (local.x * turn.y + local.y * turn.x + h * 0.5) * cam.scale.y;
     // Depth of the sprite's middle, so the ground does not cut into its feet.
     clip.z = project(i.pos + vec3<f32>(0.0, 0.0, h * 0.7)).z;
     var u = c.x;

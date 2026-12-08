@@ -2,7 +2,7 @@
 
 use crate::fighter::Look;
 use crate::game::{Game, Mode};
-use crate::render::{Inst, Scene};
+use crate::render::{Inst, Scene, TILT};
 use crate::world::{Cell, H, LEVELS, LEVEL_HEIGHT, W};
 
 pub const CELL: u32 = 32;
@@ -11,6 +11,11 @@ pub const TEAM_COLORS: [[f32; 3]; 4] = [[0.92, 0.25, 0.22], [0.25, 0.5, 0.95], [
 
 /// Fighter sprite height in world units.
 const SPRITE: f32 = 2.0;
+
+/// Which way something moving over the ground points on screen: radians anticlockwise from right.
+fn heading(vx: f32, vy: f32) -> f32 {
+    (-vy * TILT.sin()).atan2(vx)
+}
 
 /// The sprite sheet in memory: built-in art plus rows added for player characters.
 pub struct Atlas {
@@ -203,7 +208,21 @@ pub fn scene(game: &Game, atlas: &Atlas) -> Scene {
             color: [team[0], team[1], team[2], flash],
             uv: atlas.uv(frame, def.row),
         });
+        // Three sparks circle the head of anyone stunned.
+        if f.stun > 0.0 {
+            for n in 0..3 {
+                let (sin, cos) = ((game.time * 7.0) as f32 + n as f32 * std::f32::consts::TAU / 3.0).sin_cos();
+                scene.blocks.push(block([x + cos * 0.4 - 0.06, y + sin * 0.2, base + SPRITE - 0.15], [0.12; 3], [1.0, 0.95, 0.3], 1.0));
+            }
+        }
         let health = (f.hp / def.hp).clamp(0.0, 1.0);
+        // The special meter sits under the health bar and blinks when full.
+        if f.meter > 0.0 {
+            let full = f.meter >= 1.0;
+            let colour = if full && (game.time * 6.0) as u64 % 2 == 0 { [1.0, 1.0, 0.85] } else { [1.0, 0.74, 0.12] };
+            let tall = if full { 0.1 } else { 0.06 };
+            scene.blocks.push(block([x - 0.45, y, base + SPRITE - 0.02], [0.9 * f.meter.min(1.0), 0.06, tall], colour, 1.0));
+        }
         if health < 1.0 {
             let top = [x - 0.45, y, base + SPRITE + 0.1];
             scene.blocks.push(block(top, [0.9 * health, 0.06, 0.12], team, 1.0));
@@ -213,21 +232,31 @@ pub fn scene(game: &Game, atlas: &Atlas) -> Scene {
 
     for p in &game.sim.projectiles {
         let base = p.z as f32 * LEVEL_HEIGHT;
-        let facing = if p.vx < 0.0 { -1.0 } else { 1.0 };
-        let sprite = |column: u32, size: f32, height: f32| Inst {
+        // `turn` goes in the sprite's unused third size: the shader rotates by it.
+        let sprite = |column: u32, size: f32, height: f32, width: f32, turn: f32| Inst {
             pos: [p.x, p.y, base + height],
-            size: [size * facing, size, 0.0],
+            size: [width, size, turn],
             color: [0.0; 4],
             uv: atlas.uv(column, 8),
         };
         if p.radius > 0.0 {
+            // A bomb has no front: it only leans the way it goes, and stays upright.
             let hop = ((game.time * 9.0 + p.x as f64).sin().abs() * 0.4) as f32;
-            scene.sprites.push(sprite(7, 0.8, 0.7 + hop));
+            scene.sprites.push(sprite(7, 0.8, 0.7 + hop, 0.8 * p.vx.signum(), 0.0));
         } else {
+            let turn = heading(p.vx, p.vy);
             match p.look {
-                Look::Arrow => scene.sprites.push(sprite(5, 1.0, 0.45)),
-                Look::Shuriken => scene.sprites.push(sprite(6, 0.6, 0.65)),
-                Look::Shot => scene.blocks.push(block([p.x - 0.09, p.y - 0.09, base + 0.9], [0.18; 3], [1.0, 0.92, 0.55], 1.0)),
+                Look::Arrow => scene.sprites.push(sprite(5, 1.0, 0.45, 1.0, turn)),
+                Look::Shuriken => scene.sprites.push(sprite(6, 0.6, 0.65, 0.6, turn)),
+                // A musket ball trails sparks, so it can be seen where it came from.
+                Look::Shot => {
+                    let speed = p.vx.hypot(p.vy).max(0.01);
+                    for (back, size) in [(0.0, 0.18), (0.28, 0.12), (0.5, 0.08)] {
+                        let (x, y) = (p.x - p.vx / speed * back, p.y - p.vy / speed * back);
+                        let half = size / 2.0;
+                        scene.blocks.push(block([x - half, y - half, base + 0.9], [size; 3], [1.0, 0.92, 0.55], 1.0));
+                    }
+                }
             }
         }
     }
@@ -253,7 +282,7 @@ pub fn scene(game: &Game, atlas: &Atlas) -> Scene {
 mod tests {
     use super::*;
     use crate::fighter::roster;
-    use crate::sim::Sim;
+    use crate::sim::{Projectile, Sim};
 
     #[test]
     fn atlas_has_team_colour_and_grows_by_rows() {
@@ -265,6 +294,34 @@ mod tests {
         assert!(atlas.add_row(&[0; 4]).is_err());
         assert!(decode_png(b"not a png", 64).is_err());
         assert!(decode_png(include_bytes!("../../assets/graphics/atlas.png"), 64).is_err());
+    }
+
+    #[test]
+    fn arrows_point_where_they_fly() {
+        let mut game = Game::new(Sim::new(roster(), 1));
+        // East, north (up the screen), west, south.
+        for (vx, vy) in [(9.0, 0.0), (0.0, -9.0), (-9.0, 0.0), (0.0, 9.0)] {
+            game.sim.projectiles.push(Projectile {
+                x: 5.0,
+                y: 5.0,
+                z: 0,
+                vx,
+                vy,
+                left: 5.0,
+                power: 1.0,
+                block_damage: 0,
+                stun: 0.0,
+                radius: 0.0,
+                look: Look::Arrow,
+                side: 0,
+                owner: 0,
+            });
+        }
+        let turns: Vec<f32> = scene(&game, &Atlas::built_in()).sprites.iter().map(|s| s.size[2]).collect();
+        use std::f32::consts::{FRAC_PI_2, PI};
+        for (got, want) in turns.iter().zip([0.0, FRAC_PI_2, PI, -FRAC_PI_2]) {
+            assert!((got.sin() - want.sin()).abs() < 1e-4 && (got.cos() - want.cos()).abs() < 1e-4, "{got} != {want}");
+        }
     }
 
     #[test]

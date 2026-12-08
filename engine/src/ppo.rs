@@ -1,13 +1,17 @@
 //! A small PPO implementation: two multi-layer perceptrons, masked categorical heads and Adam.
 //! Written by hand to keep the engine free of an ML framework.
 
-use crate::brain::OBS;
+use crate::brain::{OBS, PER_SLOT};
+use crate::fighter::SLOTS;
 use crate::sim::{Action, Rng, MOVE_ACTIONS, SLOT_ACTIONS, TARGET_ACTIONS};
 
 const HIDDEN: usize = 64;
 const PLAY_SHARPNESS: f32 = 2.0;
 const HEADS: [usize; 3] = [MOVE_ACTIONS, SLOT_ACTIONS, TARGET_ACTIONS];
 const LOGITS: usize = MOVE_ACTIONS + SLOT_ACTIONS + TARGET_ACTIONS;
+const V1_OBS: usize = 96;
+const V1_SLOT_ACTIONS: usize = 5;
+const V1_LOGITS: usize = MOVE_ACTIONS + V1_SLOT_ACTIONS + TARGET_ACTIONS;
 
 /// Fully connected layers with tanh between them. Weights are stored input by input, then biases.
 #[derive(Clone)]
@@ -181,6 +185,70 @@ impl Net {
 
     pub fn params(&self) -> impl Iterator<Item = f32> + '_ {
         self.policy.params.iter().chain(&self.value.params).copied()
+    }
+
+    /// The size of a v0.1.0 brain: 96 inputs and four move slots.
+    pub fn v1_param_count() -> usize {
+        Mlp::count(V1_OBS, V1_LOGITS) + Mlp::count(V1_OBS, 1)
+    }
+
+    /// Convert a v0.1.0 brain. `slots[k]` is where its move `k` sits now. Everything learned is
+    /// kept; new inputs start unconnected and new moves start as attractive as the old ones.
+    pub fn from_v1(params: &[f32], slots: &[usize]) -> Result<Self, String> {
+        if params.len() != Self::v1_param_count() || params.iter().any(|p| !p.is_finite()) {
+            return Err("the brain file does not fit this version of the game".into());
+        }
+        // Where each old input goes now.
+        let input = |i: usize| -> Option<usize> {
+            match i {
+                0..9 => Some(i),
+                9..49 => slots.get((i - 9) / PER_SLOT).map(|&s| 9 + s * PER_SLOT + (i - 9) % PER_SLOT),
+                _ => Some(i + 9 + SLOTS * PER_SLOT - 49),
+            }
+        };
+        let (old_policy, old_value) = params.split_at(Mlp::count(V1_OBS, V1_LOGITS));
+        let mut net = Self::new(0);
+        let first = HIDDEN * OBS;
+        for (mlp, old) in [(&mut net.policy, old_policy), (&mut net.value, old_value)] {
+            mlp.params[..first].fill(0.0);
+            for i in 0..V1_OBS {
+                if let Some(to) = input(i) {
+                    mlp.params[to * HIDDEN..(to + 1) * HIDDEN].copy_from_slice(&old[i * HIDDEN..(i + 1) * HIDDEN]);
+                }
+            }
+            // The first biases and the whole middle layer are unchanged in shape.
+            let middle = HIDDEN + (HIDDEN + 1) * HIDDEN;
+            mlp.params[first..first + middle].copy_from_slice(&old[HIDDEN * V1_OBS..HIDDEN * V1_OBS + middle]);
+        }
+        let start = HIDDEN * V1_OBS + HIDDEN + (HIDDEN + 1) * HIDDEN;
+        net.value.params[first + HIDDEN + (HIDDEN + 1) * HIDDEN..].copy_from_slice(&old_value[start..]);
+
+        // The last policy layer: one weight per hidden unit and output, then one bias per output.
+        // Which old output each new one copies; moves that are new take the average of the old.
+        let old_move = |new: usize| slots.iter().position(|&s| s + 1 == new).map(|k| MOVE_ACTIONS + 1 + k);
+        let sources = |out: usize| -> Vec<usize> {
+            if out < MOVE_ACTIONS + 1 {
+                vec![out]
+            } else if out >= MOVE_ACTIONS + SLOT_ACTIONS {
+                vec![out - MOVE_ACTIONS - SLOT_ACTIONS + MOVE_ACTIONS + V1_SLOT_ACTIONS]
+            } else {
+                match old_move(out - MOVE_ACTIONS) {
+                    Some(from) => vec![from],
+                    None => (0..slots.len()).map(|k| MOVE_ACTIONS + 1 + k).collect(),
+                }
+            }
+        };
+        let tail = &old_policy[start..];
+        let at = first + HIDDEN + (HIDDEN + 1) * HIDDEN;
+        for out in 0..LOGITS {
+            let from = sources(out);
+            let mean = |offset: usize, stride: usize| from.iter().map(|f| tail[offset + stride + f]).sum::<f32>() / from.len().max(1) as f32;
+            for h in 0..HIDDEN {
+                net.policy.params[at + h * LOGITS + out] = mean(0, h * V1_LOGITS);
+            }
+            net.policy.params[at + HIDDEN * LOGITS + out] = mean(HIDDEN * V1_LOGITS, 0);
+        }
+        Ok(net)
     }
 
     /// Rebuild from stored numbers, refusing anything of the wrong size or not finite.
@@ -449,6 +517,39 @@ mod tests {
             attack += (c.action.slot == 2) as u32;
         }
         assert!(approach > 200 && attack > 380, "{approach} {attack}");
+    }
+
+    #[test]
+    fn a_v1_brain_behaves_the_same_after_conversion() {
+        let mut rng = Rng::new(21);
+        let random = |mlp: &mut Mlp, rng: &mut Rng| mlp.params.iter_mut().for_each(|p| *p = rng.f32() * 0.4 - 0.2);
+        let (mut policy, mut value) = (Mlp::new(V1_OBS, V1_LOGITS, &mut rng), Mlp::new(V1_OBS, 1, &mut rng));
+        random(&mut policy, &mut rng);
+        random(&mut value, &mut rng);
+        let params: Vec<f32> = policy.params.iter().chain(&value.params).copied().collect();
+        // A swordsman: its first move became the basic attack, its second the first skill.
+        let slots = [crate::fighter::BASIC, 0];
+        let net = Net::from_v1(&params, &slots).unwrap();
+        let old: Vec<f32> = (0..V1_OBS).map(|i| if (29..49).contains(&i) { 0.0 } else { rng.f32() - 0.5 }).collect();
+        let mut new = [0.0; OBS];
+        new[..9].copy_from_slice(&old[..9]);
+        for (k, &s) in slots.iter().enumerate() {
+            new[9 + s * PER_SLOT..][..PER_SLOT].copy_from_slice(&old[9 + k * PER_SLOT..][..PER_SLOT]);
+        }
+        new[9 + SLOTS * PER_SLOT..][..V1_OBS - 49].copy_from_slice(&old[49..]);
+        // New inputs must not disturb it.
+        new[OBS - 7..].fill(1.0);
+        assert!((net.value_of(&new) - value.forward(&old).output()[0]).abs() < 1e-5);
+        let (a, b) = (net.policy.forward(&new), policy.forward(&old));
+        let (a, b) = (a.output(), b.output());
+        let close = |x: usize, y: usize| assert!((a[x] - b[y]).abs() < 1e-5, "logit {x} against old {y}: {} {}", a[x], b[y]);
+        (0..MOVE_ACTIONS + 1).for_each(|i| close(i, i));
+        close(MOVE_ACTIONS + 1 + slots[0], MOVE_ACTIONS + 1);
+        close(MOVE_ACTIONS + 1 + slots[1], MOVE_ACTIONS + 2);
+        (0..TARGET_ACTIONS).for_each(|t| close(MOVE_ACTIONS + SLOT_ACTIONS + t, MOVE_ACTIONS + V1_SLOT_ACTIONS + t));
+        let average = (b[MOVE_ACTIONS + 1] + b[MOVE_ACTIONS + 2]) / 2.0;
+        assert!((a[MOVE_ACTIONS + 1 + crate::fighter::SPECIAL] - average).abs() < 1e-5);
+        assert!(Net::from_v1(&params[1..], &slots).is_err());
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
+use crate::fighter::{BASIC, SPECIAL};
 use crate::brain::{self, OBS};
 use crate::fx::Effects;
 use crate::maps;
@@ -54,8 +55,10 @@ enum Command {
     Map { name: String },
     Clear,
     Start,
-    Training { on: bool },
-    Threads { count: u64 },
+    /// How many fighters one click puts down.
+    Squad { size: usize },
+    /// Practice threads: zero stops all learning.
+    Pace { cores: u64 },
     /// Any subset of the learning settings.
     Tune { settings: serde_json::Map<String, serde_json::Value> },
     TuneDefaults,
@@ -83,6 +86,16 @@ enum Drag {
     Pan(f32, f32),
 }
 
+const MAX_SQUAD: usize = 25;
+/// Tiles between the members of a squad.
+const SQUAD_GAP: f32 = 1.1;
+
+/// Columns and rows of the block a squad stands in.
+fn square(size: usize) -> (usize, usize) {
+    let across = (size as f32).sqrt().ceil().max(1.0) as usize;
+    (across, size.div_ceil(across))
+}
+
 pub struct Game {
     pub sim: Sim,
     /// Learned brains. Without them the scripted brain plays.
@@ -97,6 +110,8 @@ pub struct Game {
     pub tool: Tool,
     pub kind: usize,
     pub side: u8,
+    /// Fighters placed by one click, in a block.
+    pub squad: usize,
     pub building: usize,
     pub map: String,
     pub winner: Option<u8>,
@@ -130,6 +145,7 @@ impl Game {
             tool: Tool::Fighter,
             kind: 0,
             side: 0,
+            squad: 1,
             building: 0,
             map: maps::MAPS[0].to_string(),
             winner: None,
@@ -256,8 +272,8 @@ impl Game {
                 self.clear();
             }
             Command::Clear => self.clear(),
-            Command::Training { on } => self.hub()?.training.store(on, std::sync::atomic::Ordering::Relaxed),
-            Command::Threads { count } => self.hub()?.set_threads(count),
+            Command::Squad { size } => self.squad = size.clamp(1, MAX_SQUAD),
+            Command::Pace { cores } => self.hub()?.set_pace(cores),
             Command::Tune { settings } => {
                 let hub = self.hub()?;
                 let mut merged = serde_json::to_value(hub.settings()).map_err(|e| e.to_string())?;
@@ -316,7 +332,8 @@ impl Game {
             }
             (Phase::Move, Some(Drag::Paint(lx, ly))) => {
                 let spacing = match self.tool {
-                    Tool::Fighter => 1.0,
+                    // The next squad starts clear of the last.
+                    Tool::Fighter => square(self.squad).0 as f32 * SQUAD_GAP,
                     Tool::Building => 7.0,
                     _ => 0.3,
                 };
@@ -350,7 +367,13 @@ impl Game {
                     Mode::Team => (x >= W as f32 / 2.0) as u8,
                 };
                 self.winner = None;
-                self.sim.spawn(self.kind, side, x, y);
+                let (across, down) = square(self.squad);
+                for n in 0..self.squad {
+                    let dx = ((n % across) as f32 - (across - 1) as f32 / 2.0) * SQUAD_GAP;
+                    let dy = ((n / across) as f32 - (down - 1) as f32 / 2.0) * SQUAD_GAP;
+                    // Places off the map or inside walls are simply left empty.
+                    self.sim.spawn(self.kind, side, x + dx, y + dy);
+                }
             }
             Tool::Wall => {
                 self.sim.world.set_water(tx, ty, false);
@@ -395,15 +418,27 @@ impl Game {
                     "generation": kind.map_or(0, |k| k.generation.load(std::sync::atomic::Ordering::Relaxed)),
                     "skill": kind.and_then(|k| k.score()),
                     "custom": i >= BUILT_IN,
-                    "problem": def.moves.iter().find_map(|m| m.broken.get().map(|why| format!("{}: {why}", m.name))),
+                    "hp": def.hp,
+                    "speed": def.speed,
+                    "moves": std::iter::once((BASIC, &def.basic))
+                        .chain(def.moves.iter().enumerate())
+                        .chain(std::iter::once((SPECIAL, &def.special)))
+                        .map(|(slot, m)| serde_json::json!({
+                        "role": match slot { BASIC => "M1", SPECIAL => "Special", _ => "Skill" },
+                        "name": m.name,
+                        "kind": m.kind,
+                        "power": m.power,
+                        "count": m.count,
+                        "cooldown": m.cooldown,
+                    })).collect::<Vec<_>>(),
+                    "problem": def.all_moves().find_map(|(_, m)| m.broken.get().map(|why| format!("{}: {why}", m.name))),
                 })
             })
             .collect();
         let learning = self.hub.as_ref().map(|h| {
             serde_json::json!({
-                "training": h.training.load(std::sync::atomic::Ordering::Relaxed),
-                "threads": h.threads(),
-                "max_threads": train::max_threads(),
+                "pace": h.pace(),
+                "max_pace": train::max_pace(),
                 "battles": h.battles.load(std::sync::atomic::Ordering::Relaxed),
                 "settings": h.settings(),
             })
@@ -417,6 +452,7 @@ impl Game {
             "tool": format!("{:?}", self.tool).to_lowercase(),
             "kind": self.kind,
             "side": self.side,
+            "squad": self.squad,
             "building": self.building,
             "map": self.map,
             "winner": self.winner,
@@ -453,6 +489,20 @@ mod tests {
         click(&mut game, 500.0, 400.0);
         let f = &game.sim.fighters[0];
         assert!((f.x - W as f32 / 2.0).abs() < 0.1 && (f.y - H as f32 / 2.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_click_can_place_a_whole_squad() {
+        let mut game = game();
+        game.command(r#"{"cmd":"squad","size":9}"#).unwrap();
+        click(&mut game, 500.0, 400.0);
+        assert_eq!(game.sim.fighters.len(), 9);
+        game.command(r#"{"cmd":"squad","size":1000}"#).unwrap();
+        assert_eq!(game.squad, MAX_SQUAD);
+        game.command(r#"{"cmd":"squad","size":0}"#).unwrap();
+        assert_eq!(game.squad, 1);
+        let card = &game.state()["types"][0]["moves"];
+        assert_eq!((card[0]["role"].as_str(), card[3]["role"].as_str()), (Some("M1"), Some("Special")));
     }
 
     #[test]
@@ -501,7 +551,7 @@ mod tests {
     #[test]
     fn tuning_commands_reach_the_learning_settings() {
         let mut game = game();
-        assert!(game.command(r#"{"cmd":"training","on":false}"#).is_err(), "no learning attached");
+        assert!(game.command(r#"{"cmd":"pace","cores":0}"#).is_err(), "no learning attached");
         game.hub = Some(Hub::new(&game.sim.defs, None));
         game.command(r#"{"cmd":"tune","settings":{"aggression":0.9,"batch":1}}"#).unwrap();
         let s = game.state();
@@ -509,7 +559,10 @@ mod tests {
         assert_eq!(s["learning"]["settings"]["batch"], 256);
         assert!(game.command(r#"{"cmd":"tune","settings":{"cheat":1}}"#).is_err());
         assert!(game.command(r#"{"cmd":"tune","settings":{"aggression":"lots"}}"#).is_err());
+        game.command(r#"{"cmd":"pace","cores":0}"#).unwrap();
+        assert!(game.command(r#"{"cmd":"pace","cores":-1}"#).is_err());
         game.command(r#"{"cmd":"tune_defaults"}"#).unwrap();
+        assert_eq!(game.state()["learning"]["pace"], 0, "defaults leave the pace alone");
         game.command(r#"{"cmd":"brain","action":"reset","kind":2}"#).unwrap();
         click(&mut game, 500.0, 400.0);
         for _ in 0..30 {

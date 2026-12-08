@@ -11,7 +11,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::brain::{self, OBS};
-use crate::fighter::FighterDef;
+use crate::fighter::{FighterDef, SPECIAL};
 use crate::maps;
 use crate::ppo::{Hyper, Learner, Net, Sample};
 use crate::sim::{Action, Rng, Sim};
@@ -208,7 +208,12 @@ pub fn slug(name: &str) -> String {
     format!("{}-{:08x}", s.trim_matches('-'), hash as u32)
 }
 
-const MAGIC: &[u8; 8] = b"EBBRAIN1";
+const MAGIC: &[u8; 8] = b"EBBRAIN2";
+/// Brains saved by v0.1.0, which are converted on reading and left where they are.
+const MAGIC_V1: &[u8; 8] = b"EBBRAIN1";
+/// Folders under the data folder. v0.1.0's "brains" and "snapshots" are only ever read.
+const BRAINS: &str = "brains2";
+const SNAPSHOTS: &str = "snapshots2";
 
 /// A brain file is nothing but numbers.
 pub fn encode_brain(net: &Net, generation: u64) -> Vec<u8> {
@@ -218,13 +223,21 @@ pub fn encode_brain(net: &Net, generation: u64) -> Vec<u8> {
     out
 }
 
-pub fn decode_brain(bytes: &[u8]) -> Result<(Net, u64), String> {
-    if bytes.len() != 16 + Net::param_count() * 4 || &bytes[..8] != MAGIC {
-        return Err("not a brain file for this version of the game".into());
+/// `v1_slots` says where a v0.1.0 brain's moves sit now; see `fighter::v1_slots`.
+pub fn decode_brain(bytes: &[u8], v1_slots: &[usize]) -> Result<(Net, u64), String> {
+    let wrong = || "not a brain file for this version of the game".to_string();
+    let count = match bytes.get(..8) {
+        Some(magic) if magic == MAGIC => Net::param_count(),
+        Some(magic) if magic == MAGIC_V1 => Net::v1_param_count(),
+        _ => return Err(wrong()),
+    };
+    if bytes.len() != 16 + count * 4 {
+        return Err(wrong());
     }
     let generation = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
     let params: Vec<f32> = bytes[16..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-    Ok((Net::from_params(&params)?, generation))
+    let net = if &bytes[..8] == MAGIC { Net::from_params(&params)? } else { Net::from_v1(&params, v1_slots)? };
+    Ok((net, generation))
 }
 
 pub struct Hub {
@@ -234,16 +247,17 @@ pub struct Hub {
     arena: RwLock<World>,
     /// Types the player has on the field; practice favours them.
     focus: RwLock<Vec<usize>>,
-    pub training: AtomicBool,
-    active: AtomicU64,
+    /// Practice threads at work; zero means nobody learns at all.
+    pace: AtomicU64,
     stop: AtomicBool,
     pub battles: AtomicU64,
     dir: Option<PathBuf>,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
-pub fn max_threads() -> u64 {
-    std::thread::available_parallelism().map_or(2, |n| n.get() as u64).saturating_sub(2).max(1)
+/// The fastest pace: one practice thread on every core. Their lower priority keeps the game smooth.
+pub fn max_pace() -> u64 {
+    std::thread::available_parallelism().map_or(2, |n| n.get() as u64)
 }
 
 impl Hub {
@@ -255,13 +269,19 @@ impl Hub {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         settings.sanitize();
+        // Kept apart from the tuning, so "default settings" leaves the pace alone.
+        let pace = dir
+            .as_ref()
+            .and_then(|d| std::fs::read_to_string(d.join("pace")).ok())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(max_pace() / 3)
+            .min(max_pace());
         let hub = Arc::new(Self {
             kinds: RwLock::new(Vec::new()),
             settings: RwLock::new(settings),
             arena: RwLock::new(World::new()),
             focus: RwLock::new(Vec::new()),
-            training: AtomicBool::new(true),
-            active: AtomicU64::new((max_threads() / 3).max(1)),
+            pace: AtomicU64::new(pace),
             stop: AtomicBool::new(false),
             battles: AtomicU64::new(0),
             dir,
@@ -275,7 +295,7 @@ impl Hub {
 
     /// Add a fighter type. A saved brain for its name wins over `starting`.
     pub fn add_kind(&self, def: FighterDef, starting: Option<(Net, u64)>) {
-        let saved = self.brain_path("brains", &def.name).and_then(|p| std::fs::read(p).ok()).and_then(|b| decode_brain(&b).ok());
+        let saved = self.stored(BRAINS, "brains", &def.name).and_then(Result::ok);
         let (net, generation) = saved.or(starting).unwrap_or_else(|| (Net::new(seed_of(&def.name)), 0));
         let kind = Arc::new(Kind::new(def, net, generation));
         let mut kinds = write(&self.kinds);
@@ -314,16 +334,27 @@ impl Hub {
         *write(&self.focus) = present;
     }
 
-    pub fn threads(&self) -> u64 {
-        self.active.load(Ordering::Relaxed)
+    pub fn pace(&self) -> u64 {
+        self.pace.load(Ordering::Relaxed)
     }
 
-    pub fn set_threads(&self, n: u64) {
-        self.active.store(n.clamp(1, max_threads()), Ordering::Relaxed);
+    pub fn set_pace(&self, cores: u64) {
+        let cores = cores.min(max_pace());
+        self.pace.store(cores, Ordering::Relaxed);
+        if let Some(dir) = &self.dir {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(dir.join("pace"), cores.to_string());
+        }
     }
 
     fn brain_path(&self, folder: &str, name: &str) -> Option<PathBuf> {
         Some(self.dir.as_ref()?.join(folder).join(format!("{}.brain", slug(name))))
+    }
+
+    /// A stored brain: this version's file if there is one, else the one v0.1.0 left.
+    fn stored(&self, folder: &str, v1_folder: &str, name: &str) -> Option<Result<(Net, u64), String>> {
+        let bytes = [folder, v1_folder].iter().find_map(|f| std::fs::read(self.brain_path(f, name)?).ok())?;
+        Some(decode_brain(&bytes, crate::fighter::v1_slots(name)))
     }
 
     fn write_brain(&self, folder: &str, kind: &Kind) -> Result<(), String> {
@@ -345,7 +376,7 @@ impl Hub {
         }
         for kind in self.kinds() {
             if kind.generation.load(Ordering::Relaxed) > 0 {
-                if let Err(e) = self.write_brain("brains", &kind) {
+                if let Err(e) = self.write_brain(BRAINS, &kind) {
                     eprintln!("{e}");
                 }
             }
@@ -364,18 +395,19 @@ impl Hub {
             match action {
                 "reset" => {
                     kind.replace(Net::new(seed_of(&kind.def.name)), 0);
-                    if let Some(path) = self.brain_path("brains", &kind.def.name) {
-                        let _ = std::fs::remove_file(path);
+                    // Written, not deleted, so a v0.1.0 brain does not come back at the next start.
+                    if self.dir.is_some() {
+                        self.write_brain(BRAINS, kind)?;
                     }
                 }
-                "save" => self.write_brain("snapshots", kind)?,
+                "save" => self.write_brain(SNAPSHOTS, kind)?,
                 "restore" => {
-                    let Some(bytes) = self.brain_path("snapshots", &kind.def.name).and_then(|p| std::fs::read(p).ok()) else {
+                    let Some(snapshot) = self.stored(SNAPSHOTS, "snapshots", &kind.def.name) else {
                         continue;
                     };
-                    let (net, generation) = decode_brain(&bytes)?;
+                    let (net, generation) = snapshot?;
                     kind.replace(net, generation);
-                    self.write_brain("brains", kind)?;
+                    self.write_brain(BRAINS, kind)?;
                     restored += 1;
                 }
                 _ => return Err("unknown brain action".into()),
@@ -389,7 +421,7 @@ impl Hub {
 
     /// Take finished experience; learn once there is enough of it.
     pub fn submit(&self, kind: &Arc<Kind>, mut samples: Vec<Sample>) {
-        if !self.training.load(Ordering::Relaxed) || samples.is_empty() {
+        if self.pace() == 0 || samples.is_empty() {
             return;
         }
         let settings = self.settings();
@@ -446,7 +478,7 @@ impl Hub {
         }
         drop(study);
         if generation % SAVE_EVERY as u64 == 0 && self.dir.is_some() {
-            if let Err(e) = self.write_brain("brains", kind) {
+            if let Err(e) = self.write_brain(BRAINS, kind) {
                 eprintln!("{e}");
             }
         }
@@ -475,16 +507,16 @@ impl Hub {
         }
     }
 
-    /// Start the background threads. They wait while training is off.
+    /// Start the background threads. Those above the current pace wait.
     pub fn start(self: &Arc<Self>) {
         let mut workers = lock(&self.workers);
-        for index in workers.len() as u64..max_threads() {
+        for index in workers.len() as u64..max_pace() {
             let hub = self.clone();
             let spawned = std::thread::Builder::new().name(format!("practice-{index}")).spawn(move || {
                 lower_priority();
                 let mut rng = Rng::new(seed_of("practice") ^ (index + 1).wrapping_mul(0x5851_F42D_4C95_7F2D));
                 while !hub.stop.load(Ordering::Relaxed) {
-                    if !hub.training.load(Ordering::Relaxed) || index >= hub.threads() {
+                    if index >= hub.pace() {
                         std::thread::sleep(Duration::from_millis(100));
                         continue;
                     }
@@ -600,8 +632,8 @@ impl Recorder {
 
     fn situation(sim: &Sim, i: usize) -> (f32, usize, usize) {
         let me = &sim.fighters[i];
-        let moves = &sim.defs[me.kind].moves;
-        let reach = moves.iter().filter(|m| !m.heals()).map(|m| m.range).fold(0.0, f32::max) * 0.8;
+        let moves = sim.defs[me.kind].all_moves().filter(|(s, m)| *s != SPECIAL && !m.heals());
+        let reach = moves.map(|(_, m)| m.reach()).fold(0.0, f32::max) * 0.8;
         let gap = sim.nearest_enemy(i).map_or(f32::NAN, |j| {
             ((sim.fighters[j].x - me.x).hypot(sim.fighters[j].y - me.y) - reach).max(0.0)
         });
@@ -775,7 +807,8 @@ fn practice(hub: &Arc<Hub>, rng: &mut Rng) {
         if sides[0] == 0 || sides[1] == 0 {
             break;
         }
-        if hub.stop.load(Ordering::Relaxed) {
+        // Turning the pace to zero stops work at once, not at the end of the fight.
+        if hub.stop.load(Ordering::Relaxed) || hub.pace() == 0 {
             return;
         }
     }
@@ -863,6 +896,7 @@ mod tests {
     #[test]
     fn practice_produces_experience_and_new_generations() {
         let hub = Hub::new(&roster(), None);
+        hub.set_pace(1);
         hub.set_settings(Settings { batch: 256, ..Settings::default() });
         let mut rng = Rng::new(1);
         for _ in 0..40 {
@@ -893,11 +927,31 @@ mod tests {
     }
 
     #[test]
+    fn brains_from_v1_are_converted_and_never_written_over() {
+        let dir = temp("v1");
+        let old = dir.join("brains").join(format!("{}.brain", slug("Swordsman")));
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        let mut bytes = b"EBBRAIN1".to_vec();
+        bytes.extend(42u64.to_le_bytes());
+        bytes.extend(std::iter::repeat_n(0.1f32.to_le_bytes(), Net::v1_param_count()).flatten());
+        std::fs::write(&old, &bytes).unwrap();
+        let hub = Hub::new(&roster(), Some(dir.clone()));
+        assert_eq!(hub.kinds()[0].generation.load(Ordering::Relaxed), 42, "carried over");
+        hub.save_all();
+        assert_eq!(std::fs::read(&old).unwrap(), bytes, "the old file is untouched");
+        assert_eq!(Hub::new(&roster(), Some(dir.clone())).kinds()[0].generation.load(Ordering::Relaxed), 42);
+        hub.brain_action("reset", Some(0)).unwrap();
+        let again = Hub::new(&roster(), Some(dir.clone()));
+        assert_eq!(again.kinds()[0].generation.load(Ordering::Relaxed), 0, "a reset stays reset");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn damaged_files_and_wild_settings_are_handled() {
-        assert!(decode_brain(b"EBBRAIN1").is_err());
+        assert!(decode_brain(b"EBBRAIN1", &[]).is_err() && decode_brain(b"EBBRAIN2", &[]).is_err());
         let mut bytes = encode_brain(&Net::new(1), 3);
         bytes[0] = b'X';
-        assert!(decode_brain(&bytes).is_err());
+        assert!(decode_brain(&bytes, &[]).is_err());
         let mut s = Settings { aggression: f32::NAN, learning_rate: 9e9, batch: 0, ..Settings::default() };
         s.sanitize();
         assert_eq!((s.aggression, s.learning_rate, s.batch), (0.5, 1e-2, 256));
@@ -908,6 +962,7 @@ mod tests {
     #[test]
     fn threads_start_and_stop_cleanly() {
         let hub = Hub::new(&roster(), None);
+        hub.set_pace(max_pace());
         hub.start();
         let start = std::time::Instant::now();
         while hub.battles.load(Ordering::Relaxed) == 0 && start.elapsed().as_secs() < 60 {
@@ -915,6 +970,24 @@ mod tests {
         }
         assert!(hub.battles.load(Ordering::Relaxed) > 0);
         hub.shutdown();
+    }
+
+    #[test]
+    fn pace_zero_learns_nothing_and_the_pace_is_remembered() {
+        let dir = temp("pace");
+        let hub = Hub::new(&roster(), Some(dir.clone()));
+        hub.set_pace(u64::MAX);
+        assert_eq!(hub.pace(), max_pace());
+        hub.set_pace(0);
+        hub.set_settings(Settings { batch: 256, ..Settings::default() });
+        let mut rng = Rng::new(1);
+        for _ in 0..10 {
+            practice(&hub, &mut rng);
+        }
+        assert!(hub.kinds().iter().all(|k| k.generation.load(Ordering::Relaxed) == 0));
+        assert_eq!(hub.battles.load(Ordering::Relaxed), 0);
+        assert_eq!(Hub::new(&roster(), Some(dir.clone())).pace(), 0, "loaded at start");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Does learning actually help? Trains on every core and reports each type against the
@@ -925,12 +998,11 @@ mod tests {
         let seconds: u64 = std::env::var("EB_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(120);
         let hub = Hub::new(&roster(), None);
         let before: Vec<f32> = hub.kinds().iter().map(|k| benchmark(&k.def, &k.net(), 60)).collect();
-        hub.set_threads(max_threads());
+        hub.set_pace(max_pace());
         hub.start();
         std::thread::sleep(Duration::from_secs(seconds));
-        hub.training.store(false, Ordering::Relaxed);
         hub.shutdown();
-        println!("{} practice fights in {seconds}s on {} threads", hub.battles.load(Ordering::Relaxed), max_threads());
+        println!("{} practice fights in {seconds}s on {} threads", hub.battles.load(Ordering::Relaxed), max_pace());
         for (k, b) in hub.kinds().iter().zip(before) {
             println!(
                 "{:16} gen {:5}  untrained {b:+.2}  trained {:+.2}",

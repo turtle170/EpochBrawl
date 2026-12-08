@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::fighter::{roster, FighterDef};
+use crate::fighter::{roster, v1_slots, FighterDef};
 use crate::ppo::Net;
 use crate::script;
 use crate::train::{decode_brain, slug};
@@ -82,7 +82,7 @@ pub fn load(dir: &Path) -> Result<Character, String> {
     let sprite = read(dir, "sprite.png", MAX_SPRITE)?;
     let row = sprite_row(&sprite)?;
     let mut files = vec![("character.json".to_string(), manifest), ("sprite.png".to_string(), sprite)];
-    for m in &mut def.moves {
+    for m in def.all_moves_mut() {
         let Some(name) = m.script.take() else { continue };
         if !plain_name(&name) {
             return Err(format!("{}: \"script\" must be a .luau file name in the same folder", m.name));
@@ -97,7 +97,7 @@ pub fn load(dir: &Path) -> Result<Character, String> {
     }
     let brain = if dir.join("brain.brain").exists() {
         let bytes = read(dir, "brain.brain", MAX_BRAIN)?;
-        let brain = decode_brain(&bytes).map_err(|e| format!("brain.brain: {e}"))?;
+        let brain = decode_brain(&bytes, v1_slots(&def.name)).map_err(|e| format!("brain.brain: {e}"))?;
         files.push(("brain.brain".to_string(), bytes));
         Some(brain)
     } else {
@@ -151,11 +151,14 @@ const EXAMPLE_MANIFEST: &str = r#"{
   "name": "Spark Mage",
   "hp": 75,
   "speed": 2.9,
+  "basic": { "name": "Poke", "kind": "melee", "range": 1.1, "cooldown": 0.6, "power": 6 },
   "moves": [
     { "name": "Triple spark", "kind": "projectile", "range": 8, "cooldown": 2.2, "power": 24,
       "look": "shuriken", "script": "triple_spark.luau" },
-    { "name": "Poke", "kind": "melee", "range": 1.1, "cooldown": 1.0, "power": 8 }
-  ]
+    { "name": "Shove", "kind": "burst", "range": 1.6, "radius": 1.6, "cooldown": 5, "power": 8, "stun": 0.8 }
+  ],
+  "special": { "name": "Storm", "kind": "projectile", "range": 8, "cooldown": 9, "power": 9, "count": 9,
+    "look": "shuriken" }
 }
 "#;
 
@@ -175,9 +178,14 @@ Importing again with the same name updates the character. You own what you make 
 
 ## character.json
 - name (not a built-in name), hp 10-400, speed 0.5-7, radius 0.2-0.6, armor 0-0.5
-- moves: 1 to 4. kind is melee, projectile, heal, explosion or dash.
-  range 0.5-14, cooldown 0.3-20 seconds, power 0-60, radius 0-3, block_damage 0-12,
-  look is arrow, shot or shuriken. Numbers outside these ranges are pulled back in.
+- basic: the M1. Every third one in a row hits harder. Left out, it is a plain punch.
+- moves: the skills, 1 to 4.
+- special: usable when the meter is full from fighting. Left out, it is a plain burst.
+- Each move: kind is melee, projectile, heal, explosion, dash or burst (hits all around).
+  range 0.5-14, cooldown 0.3-20 seconds, power 0-60, radius 0-4, block_damage 0-12,
+  stun 0-1.2 seconds, count 1-12 (a fan of projectiles, together at most 120 power),
+  look is arrow, shot or shuriken. A burst, or a heal with a radius, reaches as far as its radius.
+  Numbers outside these ranges are pulled back in.
 
 ## sprite.png
 Facing right, transparent background. Pure magenta (255, 0, 255) becomes the team colour.
@@ -275,6 +283,23 @@ mod tests {
         uninstall(&data, "Spark Mage").unwrap();
         assert!(installed(&data).is_empty());
         assert!(dir.join("character.json").exists(), "the player's folder stays");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_v1_character_still_loads_and_gains_a_basic_and_a_special() {
+        let root = temp("v1");
+        let dir = write_example(&root).unwrap();
+        let old = r#"{ "name": "Old Mage", "hp": 75, "speed": 2.9, "moves": [
+            { "name": "Poke", "kind": "melee", "range": 1.1, "cooldown": 1.0, "power": 8 } ] }"#;
+        std::fs::write(dir.join("character.json"), old).unwrap();
+        let mut bytes = b"EBBRAIN1".to_vec();
+        bytes.extend(3u64.to_le_bytes());
+        bytes.extend(std::iter::repeat_n(0.0f32.to_le_bytes(), Net::v1_param_count()).flatten());
+        std::fs::write(dir.join("brain.brain"), bytes).unwrap();
+        let character = load(&dir).unwrap();
+        assert_eq!((character.def.basic.name.as_str(), character.def.special.name.as_str()), ("Punch", "Burst"));
+        assert_eq!(character.brain.unwrap().1, 3);
         std::fs::remove_dir_all(root).unwrap();
     }
 

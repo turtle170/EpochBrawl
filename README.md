@@ -30,12 +30,17 @@ Run the same command again to update.
 
 ## Play
 
-- Pick a fighter and a side on the left, then click or drag on the map.
+- Pick a fighter and a side on the left, choose how many go down per click, then click or drag on
+  the map. Walls, water and buildings are on the **Map** tab.
 - Eight fighters: Swordsman, Spear & Shield, Archer, Musketeer, Cavalry, Ninja, Healer, Bomber.
+- Each has a basic attack (M1), skills and a special. Every third M1 hits harder. A hit stuns, so
+  attacks chain into combos; the fifth hit of a combo frees the victim.
+- The gold bar is the special meter. It fills by dealing damage, taking it and healing.
 - Paint walls and water, or place buildings. Fighters can enter, climb and break through them.
 - Right-drag moves the view, scroll zooms, `P` or space pauses, `1` to `8` pick a fighter.
-- The panel on the right controls learning: practice on or off, how many processor cores it may
-  use, how each fighter behaves, and saving, restoring or resetting what they have learned.
+- The panel on the right controls learning (**Learning** button or `L` hides it): the training
+  pace, from off to every processor core, how each fighter behaves, and saving, restoring or
+  resetting what they have learned. Brains from v0.1 carry over; their old files are not changed.
 
 ## Make your own characters
 
