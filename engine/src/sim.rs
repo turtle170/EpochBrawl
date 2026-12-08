@@ -1369,6 +1369,17 @@ mod tests {
     }
 
     #[test]
+    fn building_is_for_the_ground_floor_and_never_replaces_a_block() {
+        let mut sim = builder(1, 15.5);
+        sim.fighters[0].z = 1;
+        assert_eq!(sim.usable(0) >> 3 & 1, 0);
+        sim.fighters[0].z = 0;
+        sim.world.set_wall(Cell::new(12, 11, 0), crate::world::WALL_HP);
+        use_slot(&mut sim, 0, 2);
+        assert_eq!((sim.world.built(), sim.world.wall(Cell::new(12, 11, 0))), (1, crate::world::WALL_HP));
+    }
+
+    #[test]
     fn building_stops_after_its_uses() {
         let mut sim = builder(3, 17.5);
         assert_eq!(sim.usable(0) >> 3 & 1, 1);
