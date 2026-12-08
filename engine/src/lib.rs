@@ -384,6 +384,21 @@ mod characters {
 }
 
 #[cfg(test)]
+mod trenches {
+    use super::*;
+
+    #[test]
+    fn a_fighter_in_a_trench_is_drawn_below_ground() {
+        let Some(mut engine) = test_engine(None) else { return };
+        engine.game.sim.spawn(0, 0, 10.5, 10.5).unwrap();
+        let height = |engine: &Engine| view::scene(&engine.game, &engine.atlas).sprites[0].pos[2];
+        assert_eq!(height(&engine), 0.0);
+        engine.game.sim.world.dig(world::Cell::new(10, 10, 0));
+        assert_eq!(height(&engine), -view::TRENCH_DEPTH);
+    }
+}
+
+#[cfg(test)]
 mod snapshot {
     use super::*;
 

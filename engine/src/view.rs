@@ -108,6 +108,9 @@ fn faded(game: &Game) -> Vec<i32> {
     from
 }
 
+/// How far below ground level the floor of a trench lies.
+pub const TRENCH_DEPTH: f32 = 0.3;
+
 fn world(game: &Game, scene: &mut Scene) {
     let world = &game.sim.world;
     let fade = faded(game);
@@ -117,6 +120,20 @@ fn world(game: &Game, scene: &mut Scene) {
             if world.water(x, y) {
                 let ripple = ((game.time * 2.0 + (x * 3 + y * 5) as f64).sin() * 0.04) as f32;
                 scene.blocks.push(block([fx, fy, -0.4], [1.0, 1.0, 0.2 + ripple], tint([0.2, 0.45, 0.78], grain(x, y, 0)), 1.0));
+            } else if world.trench(x, y) {
+                scene.blocks.push(block([fx, fy, -0.4], [1.0, 1.0, 0.4 - TRENCH_DEPTH], tint([0.42, 0.3, 0.18], grain(x, y, 1)), 1.0));
+                // Spoil heaped along the edges, so a trench reads at a glance.
+                let heap = tint([0.55, 0.42, 0.26], grain(x, y, 2));
+                for (dx, dy, at, size) in [
+                    (0, -1, [fx, fy], [1.0, 0.16]),
+                    (0, 1, [fx, fy + 0.84], [1.0, 0.16]),
+                    (-1, 0, [fx, fy], [0.16, 1.0]),
+                    (1, 0, [fx + 0.84, fy], [0.16, 1.0]),
+                ] {
+                    if !world.trench(x + dx, y + dy) {
+                        scene.blocks.push(block([at[0], at[1], -TRENCH_DEPTH], [size[0], size[1], TRENCH_DEPTH + 0.08], heap, 1.0));
+                    }
+                }
             } else {
                 let checker = if (x + y) % 2 == 0 { 1.0 } else { 0.95 };
                 scene.blocks.push(block([fx, fy, -0.4], [1.0, 1.0, 0.4], tint([0.36, 0.55, 0.27], checker * grain(x, y, 1)), 1.0));
@@ -190,7 +207,7 @@ pub fn scene(game: &Game, atlas: &Atlas) -> Scene {
         let def = &game.sim.defs[f.kind];
         let x = f.prev.0 + (f.x - f.prev.0) * blend;
         let y = f.prev.1 + (f.y - f.prev.1) * blend;
-        let base = f.z as f32 * LEVEL_HEIGHT;
+        let base = f.z as f32 * LEVEL_HEIGHT - if game.sim.sheltered(f) { TRENCH_DEPTH } else { 0.0 };
         let team = TEAM_COLORS[f.side as usize % 4];
         let r = def.radius;
         scene.ghosts.push(block([x - r, y - r * 0.6, base + 0.01], [r * 2.0, r * 1.2, 0.01], [0.0; 3], 0.35));
