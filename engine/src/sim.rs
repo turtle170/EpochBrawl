@@ -1352,6 +1352,23 @@ mod tests {
     }
 
     #[test]
+    fn a_wall_never_closes_on_a_fighter() {
+        let mut sim = builder(1, 15.5);
+        sim.spawn(0, 0, 12.5, 10.5).unwrap();
+        use_slot(&mut sim, 0, 2);
+        assert_eq!(sim.world.wall(Cell::new(12, 10, 0)), 0, "someone stands there");
+        assert!(sim.world.wall(Cell::new(12, 11, 0)) > 0);
+    }
+
+    #[test]
+    fn with_room_for_one_tile_one_is_built_and_the_use_is_spent() {
+        let mut sim = builder(1, 15.5);
+        sim.world.set_water(12, 11, true);
+        use_slot(&mut sim, 0, 2);
+        assert_eq!((sim.world.built(), sim.fighters[0].builds_left), (1, BUILD_USES - 1));
+    }
+
+    #[test]
     fn building_stops_after_its_uses() {
         let mut sim = builder(3, 17.5);
         assert_eq!(sim.usable(0) >> 3 & 1, 1);
