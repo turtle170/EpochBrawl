@@ -97,6 +97,14 @@ impl Settings {
         fix(&mut self.reward_closing, 0.0, 0.1, d.reward_closing);
     }
 
+    /// How much the temper slider weighs what a fighter does to others, and what happens to it.
+    fn temper(&self) -> (f32, f32) {
+        // The careful half moves half as far. Taken to its full extent, being hurt outweighed
+        // hurting, and brains learned to stand about until the time ran out.
+        let bold = if self.aggression < 0.5 { 0.25 + self.aggression * 0.5 } else { self.aggression };
+        (0.5 + bold, 1.5 - bold)
+    }
+
     fn hyper(&self) -> Hyper {
         Hyper {
             // The speed slider spans a tenth to ten times the base rate, roughly.
@@ -656,8 +664,7 @@ impl Recorder {
 
     fn reward(sim: &mut Sim, i: usize, p: &Pending, s: &Settings, now: (f32, usize, usize)) -> f32 {
         let tally = std::mem::take(&mut sim.fighters[i].tally);
-        let eager = 0.5 + s.aggression;
-        let careful = 1.5 - s.aggression;
+        let (eager, careful) = s.temper();
         let (gap, allies, enemies) = now;
         let closing = if gap.is_finite() && p.gap.is_finite() { (p.gap - gap).clamp(-1.5, 1.5) } else { 0.0 };
         let team = (p.enemies.saturating_sub(enemies) as f32 - p.allies.saturating_sub(allies) as f32) * s.teamwork * 0.3;
@@ -744,7 +751,7 @@ impl Recorder {
             track.dead = true;
             if let Some(p) = track.pending.take() {
                 let now = Self::situation(sim, i);
-                let reward = Self::reward(sim, i, &p, &settings, now) - settings.reward_death * (1.5 - settings.aggression);
+                let reward = Self::reward(sim, i, &p, &settings, now) - settings.reward_death * settings.temper().1;
                 track.steps.push(Step { pending: p, reward });
             }
         }
@@ -950,6 +957,29 @@ mod tests {
         assert!(reward(0.0, 0.0) < 0.0, "standing about costs something");
         assert!(reward(10.0, 0.0) > 0.0, "hurting someone is worth it");
         assert!(reward(0.0, 10.0) > 0.0, "so is healing");
+    }
+
+    #[test]
+    fn every_temper_finds_an_even_exchange_worth_taking() {
+        let mut sim = Sim::new(roster(), 1);
+        sim.spawn(0, 0, 10.5, 10.5).unwrap();
+        sim.spawn(0, 1, 20.5, 10.5).unwrap();
+        let now = Recorder::situation(&sim, 0);
+        let (gap, allies, enemies) = now;
+        let p = Pending { obs: [0.0; OBS], mask: 1, action: Default::default(), logp: 0.0, value: 0.0, gap, allies, enemies };
+        // Lose a whole health bar and die; do the same to someone.
+        let exchange = |sim: &mut Sim, s: &Settings| {
+            let tally = &mut sim.fighters[0].tally;
+            (tally.dealt, tally.taken, tally.kills) = (100.0, 100.0, 1.0);
+            Recorder::reward(sim, 0, &p, s, now) - s.reward_death * s.temper().1
+        };
+        for aggression in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let s = Settings { aggression, ..Settings::default() };
+            assert!(exchange(&mut sim, &s) > 0.0, "at {aggression} fighting back is not worth it");
+        }
+        // The careful end still minds being hurt more than the middle does.
+        let careful = |aggression| Settings { aggression, ..Settings::default() }.temper().1;
+        assert!(careful(0.0) > careful(0.25) && careful(0.25) > careful(0.5));
     }
 
     #[test]
