@@ -1,4 +1,4 @@
-//! The block grid: walls, floors, ladders and water, with sight, damage, collapse and paths.
+//! The block grid: walls, floors, ladders, water and trenches, with sight, damage, collapse and paths.
 
 use std::collections::VecDeque;
 
@@ -9,6 +9,10 @@ pub const LEVELS: i32 = 4;
 pub const LEVEL_HEIGHT: f32 = 1.5;
 pub const WALL_HP: u8 = 12;
 pub const FLOOR_HP: u8 = 8;
+/// A wall a fighter throws up is weaker than one the player places.
+pub const BUILT_WALL_HP: u8 = 6;
+/// Most tiles fighters can have built at once; beyond it the oldest goes.
+pub const MAX_BUILT: usize = 40;
 /// How far a slab can reach sideways from a block that stands on something.
 const SPAN: u8 = 3;
 pub const UNREACHABLE: u16 = u16::MAX;
@@ -54,6 +58,10 @@ pub struct World {
     /// A ladder in a cell leads to the cell above.
     ladders: Vec<bool>,
     water: Vec<bool>,
+    /// Dug into the ground: still walkable, but it shelters whoever stands in it.
+    trenches: Vec<bool>,
+    /// Ground tiles fighters built, oldest first.
+    built: VecDeque<Cell>,
     /// Bumped on every change, so cached paths know when to recompute.
     pub version: u32,
 }
@@ -71,6 +79,8 @@ impl World {
             floors: vec![0; CELLS],
             ladders: vec![false; CELLS],
             water: vec![false; (W * H) as usize],
+            trenches: vec![false; (W * H) as usize],
+            built: VecDeque::new(),
             version: 1,
         }
     }
@@ -91,8 +101,70 @@ impl World {
         Cell::new(x, y, 0).inside() && self.water[(y * W + x) as usize]
     }
 
+    pub fn trench(&self, x: i32, y: i32) -> bool {
+        Cell::new(x, y, 0).inside() && self.trenches[(y * W + x) as usize]
+    }
+
+    /// How many tiles fighters have built and still stand.
+    pub fn built(&self) -> usize {
+        self.built.len()
+    }
+
+    /// A fighter throws up a wall on the ground.
+    pub fn build_wall(&mut self, c: Cell) {
+        if c.z == 0 && c.inside() && self.walls[c.index()] == 0 && !self.water(c.x, c.y) {
+            self.set_wall(c, BUILT_WALL_HP);
+            self.record(c);
+        }
+    }
+
+    /// A fighter digs a trench. Digging bumps no version: paths do not change.
+    pub fn dig(&mut self, c: Cell) {
+        if c.z == 0 && c.inside() && self.walls[c.index()] == 0 && !self.water(c.x, c.y) && !self.trench(c.x, c.y) {
+            self.trenches[(c.y * W + c.x) as usize] = true;
+            self.record(c);
+        }
+    }
+
+    /// Take away everything fighters built; what the player placed stays.
+    pub fn remove_built(&mut self) {
+        while let Some(c) = self.built.pop_front() {
+            self.demolish(c);
+        }
+    }
+
+    fn record(&mut self, c: Cell) {
+        self.built.push_back(c);
+        while self.built.len() > MAX_BUILT {
+            if let Some(old) = self.built.pop_front() {
+                self.demolish(old);
+            }
+        }
+    }
+
+    fn demolish(&mut self, c: Cell) {
+        let ground = (c.y * W + c.x) as usize;
+        if self.trenches[ground] {
+            self.trenches[ground] = false;
+        } else {
+            self.walls[c.index()] = 0;
+            self.version += 1;
+            // Anything resting on it falls.
+            self.collapse(&mut Vec::new());
+        }
+    }
+
+    /// The player or the map changed this ground tile, so it is no longer something a fighter built.
+    fn forget(&mut self, c: Cell) {
+        if c.z == 0 && c.inside() {
+            self.trenches[(c.y * W + c.x) as usize] = false;
+            self.built.retain(|b| *b != c);
+        }
+    }
+
     pub fn set_wall(&mut self, c: Cell, hp: u8) {
         if c.inside() {
+            self.forget(c);
             self.walls[c.index()] = hp;
             self.version += 1;
         }
@@ -107,6 +179,7 @@ impl World {
 
     pub fn set_ladder(&mut self, c: Cell, on: bool) {
         if c.inside() && c.z < LEVELS - 1 {
+            self.forget(c);
             self.ladders[c.index()] = on;
             self.version += 1;
         }
@@ -114,6 +187,7 @@ impl World {
 
     pub fn set_water(&mut self, x: i32, y: i32, on: bool) {
         if Cell::new(x, y, 0).inside() {
+            self.forget(Cell::new(x, y, 0));
             self.water[(y * W + x) as usize] = on;
             self.version += 1;
         }
@@ -278,6 +352,7 @@ impl World {
         }
         layer[i] = layer[i].saturating_sub(amount);
         if layer[i] == 0 {
+            self.forget(c);
             self.version += 1;
             gone.push(c);
             self.collapse(&mut gone);
@@ -390,5 +465,39 @@ mod tests {
             assert!(world.damage(c, 99).is_empty());
             assert!(world.next_step(&world.flow_field([c]), c).is_none());
         }
+    }
+
+    #[test]
+    fn built_tiles_are_capped_and_removable_and_player_tiles_stay() {
+        let mut w = World::new();
+        w.set_wall(Cell::new(1, 1, 0), WALL_HP);
+        for x in 0..MAX_BUILT as i32 + 1 {
+            w.build_wall(Cell::new(x, 5, 0));
+        }
+        assert_eq!(w.built(), MAX_BUILT);
+        assert_eq!(w.wall(Cell::new(0, 5, 0)), 0, "the oldest went first");
+        assert_eq!(w.wall(Cell::new(1, 5, 0)), BUILT_WALL_HP);
+        w.dig(Cell::new(3, 9, 0));
+        assert!(w.trench(3, 9) && w.walkable(Cell::new(3, 9, 0)));
+        w.remove_built();
+        assert_eq!((w.built(), w.trench(3, 9), w.wall(Cell::new(5, 5, 0))), (0, false, 0));
+        assert_eq!(w.wall(Cell::new(1, 1, 0)), WALL_HP);
+    }
+
+    #[test]
+    fn editing_or_breaking_a_built_tile_forgets_it() {
+        let mut w = World::new();
+        let c = Cell::new(4, 4, 0);
+        w.build_wall(c);
+        w.damage(c, BUILT_WALL_HP);
+        assert_eq!(w.built(), 0);
+        w.build_wall(c);
+        w.set_wall(c, WALL_HP); // the player painted over it
+        w.remove_built();
+        assert_eq!(w.wall(c), WALL_HP);
+        w.clear_tile(4, 4);
+        w.dig(c);
+        w.set_water(4, 4, true);
+        assert_eq!((w.built(), w.trench(4, 4)), (0, false));
     }
 }
