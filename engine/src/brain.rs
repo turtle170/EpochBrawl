@@ -181,7 +181,7 @@ mod tests {
     fn the_scripted_opponent_never_builds() {
         let mut sim = Sim::new(roster(), 1);
         sim.spawn(1, 0, 10.5, 10.5).unwrap();
-        sim.spawn(0, 1, 17.5, 10.5).unwrap();
+        sim.spawn(0, 1, 15.5, 10.5).unwrap();
         assert_eq!(sim.usable(0) >> 3 & 1, 1);
         assert_ne!(scripted(&sim, 0).slot, 3);
     }

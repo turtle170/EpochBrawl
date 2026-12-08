@@ -240,7 +240,7 @@ pub fn roster() -> Vec<FighterDef> {
             vec![
                 stun(0.8, mv("Shield bash", Melee, 1.1, 3.0, 9.0, 2)),
                 around("Sweep", Burst, 2.2, 6.0, 14.0, 1, 0.4),
-                stun(0.0, mv("Barricade", Wall, 10.0, 8.0, 0.0, 0)),
+                stun(0.0, mv("Barricade", Wall, 6.0, 8.0, 0.0, 0)),
             ],
             stun(1.0, mv("Phalanx rush", Dash, 6.0, 8.0, 38.0, 8)),
         ),

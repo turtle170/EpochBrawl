@@ -1335,13 +1335,20 @@ mod tests {
 
     #[test]
     fn a_barricade_goes_up_between_builder_and_enemy() {
-        let mut sim = builder(1, 17.5);
+        let mut sim = builder(1, 15.5);
         use_slot(&mut sim, 0, 2);
         assert_eq!(sim.world.built(), 2);
         assert!(!sim.world.line_of_sight(sim.fighters[0].pos(), sim.fighters[1].pos()));
         assert_eq!(sim.fighters[0].builds_left, BUILD_USES - 1);
         sim.clear();
         assert_eq!(sim.world.built(), 0);
+    }
+
+    #[test]
+    fn a_barricade_waits_for_the_enemy_to_come_near() {
+        // Thrown up early it only stands in the builder's own way. A trench has no such trouble.
+        assert_eq!(builder(1, 18.5).usable(0) >> 3 & 1, 0);
+        assert_eq!(builder(3, 18.5).usable(0) >> 3 & 1, 1);
     }
 
     #[test]
@@ -1354,7 +1361,7 @@ mod tests {
 
     #[test]
     fn a_build_with_nowhere_to_go_is_not_offered_and_costs_nothing() {
-        let mut sim = builder(1, 17.5);
+        let mut sim = builder(1, 15.5);
         for y in 8..=12 {
             for x in 11..=12 {
                 sim.world.set_water(x, y, true);
