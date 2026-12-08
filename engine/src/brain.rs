@@ -44,7 +44,7 @@ pub fn observe(sim: &Sim, i: usize, out: &mut [f32; OBS]) -> u8 {
     put(def.radius);
     put(me.z as f32 / 3.0);
     put(sim.world.ladder(cell) as u8 as f32);
-    put(covered as u8 as f32);
+    put((covered || sim.sheltered(me)) as u8 as f32);
     put(allies.len() as f32 / 20.0);
     put(enemies.len() as f32 / 20.0);
 
@@ -130,7 +130,7 @@ pub fn scripted(sim: &Sim, i: usize) -> Action {
     let worth = |slot: usize, power: f32| if slot == SPECIAL { f32::MAX } else { power };
     let best = def
         .all_moves()
-        .filter(|(s, m)| !m.heals() && usable(*s))
+        .filter(|(s, m)| !m.heals() && !m.builds() && usable(*s))
         .max_by(|a, b| worth(a.0, a.1.power * a.1.count as f32).total_cmp(&worth(b.0, b.1.power * b.1.count as f32)))
         .map_or(0, |(s, _)| s as u8 + 1);
 
@@ -175,5 +175,14 @@ mod tests {
         let slash = 1 << (crate::fighter::BASIC + 1);
         assert_eq!(mask & slash, slash, "slash is in reach");
         assert_eq!(obs[enemy], 1.0);
+    }
+
+    #[test]
+    fn the_scripted_opponent_never_builds() {
+        let mut sim = Sim::new(roster(), 1);
+        sim.spawn(1, 0, 10.5, 10.5).unwrap();
+        sim.spawn(0, 1, 17.5, 10.5).unwrap();
+        assert_eq!(sim.usable(0) >> 3 & 1, 1);
+        assert_ne!(scripted(&sim, 0).slot, 3);
     }
 }

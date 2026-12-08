@@ -23,6 +23,11 @@ const CHAIN_WINDOW: f32 = 0.9;
 
 pub const MOVE_ACTIONS: usize = 8;
 pub const SLOT_ACTIONS: usize = SLOTS + 1;
+/// Times a fighter can build in one life.
+pub const BUILD_USES: u8 = 2;
+/// Damage that gets through to a shot fighter standing in a trench, and the pace of walking in one.
+const TRENCH_SHOTS: f32 = 0.4;
+const TRENCH_SPEED: f32 = 0.6;
 pub const TARGET_ACTIONS: usize = 3;
 
 pub mod movement {
@@ -99,6 +104,7 @@ pub struct Fighter {
     chain_left: f32,
     /// 0 to 1; a full meter unlocks the special.
     pub meter: f32,
+    pub builds_left: u8,
     pub tally: Tally,
     dash: Option<Dash>,
     /// Where "take cover" is heading.
@@ -258,6 +264,7 @@ impl Sim {
             chain: 0,
             chain_left: 0.0,
             meter: 0.0,
+            builds_left: BUILD_USES,
             tally: Tally::default(),
             dash: None,
             cover: None,
@@ -275,6 +282,7 @@ impl Sim {
     }
 
     pub fn clear(&mut self) {
+        self.world.remove_built();
         self.fighters.clear();
         self.projectiles.clear();
         self.events.clear();
@@ -335,7 +343,8 @@ impl Sim {
         }
         let me = &self.fighters[i];
         let in_reach = self.enemies(i).filter(|(j, _)| self.reaches(i, *j, m));
-        if choice == target::WEAKEST {
+        // Building always faces the nearest, so what is offered is what happens.
+        if choice == target::WEAKEST && !m.builds() {
             in_reach.min_by(|a, b| a.1.hp.total_cmp(&b.1.hp)).map(|(j, _)| j)
         } else {
             in_reach.min_by(|a, b| me.distance(a.1).total_cmp(&me.distance(b.1))).map(|(j, _)| j)
@@ -347,11 +356,41 @@ impl Sim {
         let f = &self.fighters[i];
         let mut mask = 1;
         for (slot, m) in self.defs[f.kind].all_moves() {
-            if (slot != SPECIAL || f.meter >= 1.0) && f.cooldowns[slot] <= 0.0 && m.broken.get().is_none() && self.pick_target(i, m, target::NEAREST).is_some() {
+            if (slot != SPECIAL || f.meter >= 1.0) && f.cooldowns[slot] <= 0.0 && m.broken.get().is_none()
+                && self.pick_target(i, m, target::NEAREST).is_some_and(|t| !m.builds() || !self.build_cells(i, t, m).is_empty())
+            {
                 mask |= 1 << (slot + 1);
             }
         }
         mask
+    }
+
+    /// The tiles building move `m` would fill, facing fighter `t`. Empty when it cannot be used.
+    fn build_cells(&self, i: usize, t: usize, m: &Move) -> Vec<Cell> {
+        let (me, to) = (&self.fighters[i], &self.fighters[t]);
+        if me.builds_left == 0 || me.z != 0 {
+            return Vec::new();
+        }
+        let (dx, dy) = (to.x - me.x, to.y - me.y);
+        let length = dx.hypot(dy).max(0.01);
+        let (dx, dy) = (dx / length, dy / length);
+        // Across the line to the enemy, snapped to the grid.
+        let (ax, ay) = if dx.abs() >= dy.abs() { (0, 1) } else { (1, 0) };
+        let wall = m.kind == MoveKind::Wall;
+        // 1.5 tiles ahead is always past the builder's own tile.
+        let first = if wall { Cell::at(me.x + dx * 1.5, me.y + dy * 1.5, 0) } else { me.cell() };
+        let free = |c: &Cell| {
+            let open = c.inside() && !self.world.water(c.x, c.y) && self.world.wall(*c) == 0 && !self.world.ladder(*c) && !self.world.trench(c.x, c.y);
+            // A wall must not close on anybody.
+            let occupied = || {
+                self.fighters.iter().any(|f| {
+                    let (nx, ny) = (f.x.clamp(c.x as f32, c.x as f32 + 1.0), f.y.clamp(c.y as f32, c.y as f32 + 1.0));
+                    f.alive() && f.z == 0 && (f.x - nx).hypot(f.y - ny) < self.defs[f.kind].radius
+                })
+            };
+            open && !(wall && occupied())
+        };
+        [first, Cell::new(first.x + ax, first.y + ay, 0)].into_iter().filter(free).collect()
     }
 
     /// Give a fighter its action until the next decision.
@@ -367,11 +406,17 @@ impl Sim {
         f.cover = cover;
     }
 
+    /// Standing in a trench.
+    pub fn sheltered(&self, f: &Fighter) -> bool {
+        let c = f.cell();
+        f.z == 0 && self.world.trench(c.x, c.y)
+    }
+
     fn find_cover(&self, i: usize) -> Option<Cell> {
         let enemy = self.nearest_enemy(i)?;
         let from = self.fighters[enemy].pos();
         self.world.search(self.fighters[i].cell(), 7, |c| {
-            !self.world.line_of_sight(from, (c.x as f32 + 0.5, c.y as f32 + 0.5, c.z))
+            (c.z == 0 && self.world.trench(c.x, c.y)) || !self.world.line_of_sight(from, (c.x as f32 + 0.5, c.y as f32 + 0.5, c.z))
         })
     }
 
@@ -644,6 +689,17 @@ impl Sim {
                 }
             }
             MoveKind::Heal => self.heal(t, m.power, id),
+            MoveKind::Wall | MoveKind::Trench => {
+                for c in self.build_cells(i, t, m) {
+                    if m.kind == MoveKind::Wall {
+                        self.world.build_wall(c);
+                    } else {
+                        self.world.dig(c);
+                    }
+                    self.event(EventKind::Break, (c.x as f32 + 0.5, c.y as f32 + 0.5, 0), side, facing, 0.0);
+                }
+                self.fighters[i].builds_left = self.fighters[i].builds_left.saturating_sub(1);
+            }
             MoveKind::Burst => {
                 self.event(EventKind::Burst, from, side, facing, m.radius);
                 self.blast(from, m.radius, m.power, m.block_damage, m.stun, side, id);
@@ -675,6 +731,9 @@ impl Sim {
             return;
         }
         let Some(t) = self.pick_target(i, &m, f.action.target) else { return };
+        if m.builds() && self.build_cells(i, t, &m).is_empty() {
+            return;
+        }
         let dx = self.fighters[t].x - self.fighters[i].x;
         let f = &mut self.fighters[i];
         let mut cooldown = m.cooldown;
@@ -853,7 +912,8 @@ impl Sim {
                     f.alive() && f.side != p.side && f.z == p.z && (f.x - p.x).hypot(f.y - p.y) <= self.defs[f.kind].radius + 0.15
                 });
                 if let Some(j) = hit {
-                    self.hurt(j, p.power, p.owner, p.stun);
+                    let shelter = if self.sheltered(&self.fighters[j]) { TRENCH_SHOTS } else { 1.0 };
+                    self.hurt(j, p.power * shelter, p.owner, p.stun);
                     return false;
                 }
                 if p.left <= 0.0 {
@@ -969,6 +1029,9 @@ impl Sim {
             }
             let f = &self.fighters[i];
             let mut speed = self.defs[f.kind].speed;
+            if self.sheltered(f) {
+                speed *= TRENCH_SPEED;
+            }
             if f.attacking > 0.0 {
                 speed *= 0.4;
             }
@@ -1249,7 +1312,8 @@ mod tests {
             for (slot, m) in def.all_moves() {
                 let mut sim = Sim::new(roster(), 1);
                 sim.spawn(kind, 0, 10.5, 10.5).unwrap();
-                sim.spawn(1, u8::from(!m.heals()), 11.5, 10.5).unwrap();
+                // Builders need room between themselves and the enemy.
+                sim.spawn(1, u8::from(!m.heals()), if m.builds() { 15.5 } else { 11.5 }, 10.5).unwrap();
                 sim.fighters[1].hp = 40.0;
                 sim.fighters[0].meter = 1.0;
                 use_slot(&mut sim, 0, slot);
@@ -1257,9 +1321,81 @@ mod tests {
                     sim.step();
                 }
                 let changed = (sim.fighters.len() > 1 && sim.fighters[1].hp != 40.0) || sim.sides()[1] == 0 && !m.heals();
-                assert!(changed, "{}: {} did nothing", def.name, m.name);
+                assert!(changed || sim.world.built() > 0, "{}: {} did nothing", def.name, m.name);
             }
         }
+    }
+
+    fn builder(kind: usize, enemy_x: f32) -> Sim {
+        let mut sim = Sim::new(roster(), 1);
+        sim.spawn(kind, 0, 10.5, 10.5).unwrap();
+        sim.spawn(0, 1, enemy_x, 10.5).unwrap();
+        sim
+    }
+
+    #[test]
+    fn a_barricade_goes_up_between_builder_and_enemy() {
+        let mut sim = builder(1, 17.5);
+        use_slot(&mut sim, 0, 2);
+        assert_eq!(sim.world.built(), 2);
+        assert!(!sim.world.line_of_sight(sim.fighters[0].pos(), sim.fighters[1].pos()));
+        assert_eq!(sim.fighters[0].builds_left, BUILD_USES - 1);
+        sim.clear();
+        assert_eq!(sim.world.built(), 0);
+    }
+
+    #[test]
+    fn building_stops_after_its_uses() {
+        let mut sim = builder(3, 17.5);
+        assert_eq!(sim.usable(0) >> 3 & 1, 1);
+        sim.fighters[0].builds_left = 0;
+        assert_eq!(sim.usable(0) >> 3 & 1, 0);
+    }
+
+    #[test]
+    fn a_build_with_nowhere_to_go_is_not_offered_and_costs_nothing() {
+        let mut sim = builder(1, 17.5);
+        for y in 8..=12 {
+            for x in 11..=12 {
+                sim.world.set_water(x, y, true);
+            }
+        }
+        assert_eq!(sim.usable(0) >> 3 & 1, 0);
+        use_slot(&mut sim, 0, 2);
+        assert_eq!((sim.fighters[0].cooldowns[2], sim.fighters[0].builds_left), (0.0, BUILD_USES));
+    }
+
+    #[test]
+    fn a_trench_softens_shots_but_not_explosions() {
+        let lost = |trench: bool, kind: usize, slot: usize| {
+            let mut sim = Sim::new(roster(), 1);
+            sim.spawn(kind, 0, 10.5, 10.5).unwrap();
+            sim.spawn(0, 1, 14.5, 10.5).unwrap();
+            if trench {
+                sim.world.dig(Cell::new(14, 10, 0));
+            }
+            let before = sim.fighters[1].hp;
+            use_slot(&mut sim, 0, slot);
+            for _ in 0..30 {
+                sim.step();
+            }
+            before - sim.fighters[1].hp
+        };
+        let open = lost(false, 2, BASIC);
+        assert!(open > 0.0);
+        assert!((lost(true, 2, BASIC) - open * 0.4).abs() < 0.01, "arrow");
+        assert!(lost(false, 7, 0) > 0.0);
+        assert_eq!(lost(true, 7, 0), lost(false, 7, 0), "bomb");
+    }
+
+    #[test]
+    fn walls_between_the_sides_do_not_stall_a_fight() {
+        let mut sim = builder(0, 17.5);
+        for y in 0..H {
+            sim.world.build_wall(Cell::new(14, y, 0));
+        }
+        run(&mut sim, 40.0);
+        assert!(sim.sides().iter().sum::<usize>() < 2 || sim.fighters.iter().any(|f| f.hp < sim.defs[f.kind].hp), "they got through");
     }
 
     #[test]

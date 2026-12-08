@@ -250,6 +250,8 @@ internal sealed class Palette : TabControl
                 "projectile" => "shot",
                 "dash" => "charge",
                 "burst" => "all around",
+                "wall" => "builds a wall",
+                "trench" => "digs a trench",
                 var other => other,
             };
             var amount = $"{move.GetProperty("power").GetDouble():0.#}";
@@ -266,7 +268,9 @@ internal sealed class Palette : TabControl
                 Margin = new Thickness(0, 5, 0, 0),
                 TextWrapping = TextWrapping.Wrap,
             });
-            _card.Children.Add(Faint($"{kind}, {amount} {(kind == "heal" ? "healed" : "damage")}, {when}"));
+            // Building does no damage, so it has no number to show.
+            var effect = move.Text("kind") is "wall" or "trench" ? kind : $"{kind}, {amount} {(kind == "heal" ? "healed" : "damage")}";
+            _card.Children.Add(Faint($"{effect}, {when}"));
         }
     }
 

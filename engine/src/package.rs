@@ -181,7 +181,9 @@ Importing again with the same name updates the character. You own what you make 
 - basic: the M1. Every third one in a row hits harder. Left out, it is a plain punch.
 - moves: the skills, 1 to 4.
 - special: usable when the meter is full from fighting. Left out, it is a plain burst.
-- Each move: kind is melee, projectile, heal, explosion, dash or burst (hits all around).
+- Each move: kind is melee, projectile, heal, explosion, dash, burst (hits all around),
+  wall or trench. wall and trench build facing the nearest enemy within range, twice per life;
+  they cannot be the basic attack and ignore power, stun, count and script.
   range 0.5-14, cooldown 0.3-20 seconds, power 0-60, radius 0-4, block_damage 0-12,
   stun 0-1.2 seconds, count 1-12 (a fan of projectiles, together at most 120 power),
   look is arrow, shot or shuriken. A burst, or a heal with a radius, reaches as far as its radius.

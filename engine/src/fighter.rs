@@ -22,6 +22,10 @@ pub enum MoveKind {
     Dash,
     /// Hits everyone around the user.
     Burst,
+    /// Throws up a short wall facing the enemy.
+    Wall,
+    /// Digs a trench to stand in.
+    Trench,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +69,11 @@ pub struct Move {
 impl Move {
     pub fn heals(&self) -> bool {
         self.kind == MoveKind::Heal
+    }
+
+    /// Changes the map instead of touching anyone.
+    pub fn builds(&self) -> bool {
+        matches!(self.kind, MoveKind::Wall | MoveKind::Trench)
     }
 
     /// How far from the user the move can touch someone.
@@ -153,6 +162,9 @@ impl FighterDef {
         if self.moves.is_empty() || self.moves.len() > SKILLS {
             return Err(format!("a character needs 1 to {SKILLS} skills, found {}", self.moves.len()));
         }
+        if self.basic.builds() {
+            return Err("the basic attack cannot build".into());
+        }
         self.hp = limit(self.hp, 10.0, 400.0);
         self.speed = limit(self.speed, 0.5, 7.0);
         self.radius = limit(self.radius, 0.2, 0.6);
@@ -169,6 +181,10 @@ impl FighterDef {
             // A fan shares a ceiling, or twelve shots would hit like twelve moves.
             if m.count > 1 {
                 m.power = m.power.min(120.0 / m.count as f32);
+            }
+            // The game places what is built, so there is nothing for these numbers or a script to do.
+            if m.builds() {
+                (m.power, m.stun, m.count, m.script) = (0.0, 0.0, 1, None);
             }
         }
         Ok(())
@@ -224,6 +240,7 @@ pub fn roster() -> Vec<FighterDef> {
             vec![
                 stun(0.8, mv("Shield bash", Melee, 1.1, 3.0, 9.0, 2)),
                 around("Sweep", Burst, 2.2, 6.0, 14.0, 1, 0.4),
+                stun(0.0, mv("Barricade", Wall, 10.0, 8.0, 0.0, 0)),
             ],
             stun(1.0, mv("Phalanx rush", Dash, 6.0, 8.0, 38.0, 8)),
         ),
@@ -242,6 +259,7 @@ pub fn roster() -> Vec<FighterDef> {
             vec![
                 stun(0.6, shot(mv("Musket", Projectile, 11.0, 3.6, 42.0, 4))),
                 Move { count: 5, ..stun(0.4, shot(mv("Buckshot", Projectile, 4.0, 6.0, 7.0, 1))) },
+                stun(0.0, mv("Dig in", Trench, 10.0, 8.0, 0.0, 0)),
             ],
             stun(1.0, shot(mv("Deadeye", Projectile, 14.0, 10.0, 48.0, 12))),
         ),
@@ -321,6 +339,17 @@ mod tests {
         def.sanitize().unwrap();
         assert_eq!((def.hp, def.speed, def.moves[0].power), (10.0, 0.5, 60.0));
         def.moves.clear();
+        assert!(def.sanitize().is_err());
+    }
+
+    #[test]
+    fn build_moves_take_no_script_and_cannot_be_the_basic_attack() {
+        let mut def = roster().remove(1);
+        def.moves[2].script = Some("return 1".into());
+        def.moves[2].power = 40.0;
+        def.sanitize().unwrap();
+        assert_eq!((def.moves[2].script.clone(), def.moves[2].power), (None, 0.0));
+        def.basic = def.moves[2].clone();
         assert!(def.sanitize().is_err());
     }
 }
