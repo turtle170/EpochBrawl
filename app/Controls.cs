@@ -410,7 +410,7 @@ internal sealed class TopBar : Border
 
         ToolTip.SetTip(Learning, "Show or hide the learning panel (L)");
         AutomationProperties.SetName(_unleashed, "Unleashed training");
-        ToolTip.SetTip(_unleashed, "Train on every core at full priority. Expect heat, battery drain and some stutter.");
+        ToolTip.SetTip(_unleashed, "Train on every core at full priority; k/s counts thousands of steps learned each second. Expect heat, battery drain and some stutter.");
         _unleashed.IsCheckedChanged += (_, _) =>
         {
             if (!_updating) _link.Send("unleash", ("on", _unleashed.IsChecked == true));
@@ -460,7 +460,7 @@ internal sealed class TopBar : Border
         // Learning arrives in batches, so measure over a couple of seconds.
         var seconds = Stopwatch.GetElapsedTime(_measured).TotalSeconds;
         if (seconds < 2) return;
-        _unleashed.OnContent = $"{(learned - _learnedThen) / seconds:N0} steps/s";
+        _unleashed.OnContent = $"Unleashed {(learned - _learnedThen) / seconds / 1000:N0}k/s";
         _measured = Stopwatch.GetTimestamp();
         _learnedThen = learned;
     }

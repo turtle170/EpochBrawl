@@ -44,7 +44,7 @@ Run the same command again to update.
   pace, from off to every processor core, how each fighter behaves, and saving, restoring or
   resetting what they have learned. Brains from v0.1 carry over; their old files are not changed.
 - **Unleashed**, in the top bar, trains on every core at full priority whatever the pace says, and
-  shows the steps learned per second. Expect heat, battery drain and some stutter. It is off each
+  shows the thousands of steps learned per second. Expect heat, battery drain and some stutter. It is off each
   time the game starts.
 
 ## Make your own characters
