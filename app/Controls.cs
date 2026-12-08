@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Avalonia;
@@ -366,6 +367,12 @@ internal sealed class TopBar : Border
 
     /// <summary>Shows or hides the learning panel.</summary>
     public ToggleButton Learning { get; } = new() { Content = "Learning", IsChecked = true };
+
+    // Its label carries the speed while it is on, so the bar needs no second control.
+    private readonly ToggleSwitch _unleashed = new() { OffContent = "Unleashed", OnContent = "Unleashed", MinWidth = 0 };
+    /// <summary>When the speed on show was last measured; 0 while not measuring.</summary>
+    private long _measured;
+    private long _learnedThen;
     private bool _updating;
     private bool _paused;
     private bool _muted;
@@ -402,11 +409,17 @@ internal sealed class TopBar : Border
         _open = Ui.Button("Open", OpenBrowser, "Open the game's private link in your browser");
 
         ToolTip.SetTip(Learning, "Show or hide the learning panel (L)");
+        AutomationProperties.SetName(_unleashed, "Unleashed training");
+        ToolTip.SetTip(_unleashed, "Train on every core at full priority. Expect heat, battery drain and some stutter.");
+        _unleashed.IsCheckedChanged += (_, _) =>
+        {
+            if (!_updating) _link.Send("unleash", ("on", _unleashed.IsChecked == true));
+        };
         // The battle's controls on the left, everything else on the right.
         var left = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
         left.Children.AddRange([_mode, _map, _start, _pause, _speed]);
         var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, HorizontalAlignment = HorizontalAlignment.Right };
-        right.Children.AddRange([clear, _mute, _browser, _open, Learning]);
+        right.Children.AddRange([clear, _mute, _browser, _open, _unleashed, Learning]);
         var row = new DockPanel { LastChildFill = true };
         DockPanel.SetDock(left, Dock.Left);
         row.Children.Add(left);
@@ -429,6 +442,29 @@ internal sealed class TopBar : Border
 
     public void TogglePause() => _link.Send("pause", ("on", !_paused));
 
+    private void ShowSpeed(JsonElement learning)
+    {
+        _unleashed.IsVisible = learning.ValueKind == JsonValueKind.Object;
+        if (!_unleashed.IsVisible) return;
+        var on = learning.GetProperty("unleashed").GetBoolean();
+        var learned = learning.GetProperty("learned").GetInt64();
+        _unleashed.IsChecked = on;
+        if (!on || _measured == 0)
+        {
+            _unleashed.OnContent = "Unleashed";
+            _measured = on ? Stopwatch.GetTimestamp() : 0;
+            _learnedThen = learned;
+            return;
+        }
+
+        // Learning arrives in batches, so measure over a couple of seconds.
+        var seconds = Stopwatch.GetElapsedTime(_measured).TotalSeconds;
+        if (seconds < 2) return;
+        _unleashed.OnContent = $"{(learned - _learnedThen) / seconds:N0} steps/s";
+        _measured = Stopwatch.GetTimestamp();
+        _learnedThen = learned;
+    }
+
     public void Update(JsonElement state)
     {
         _updating = true;
@@ -440,6 +476,7 @@ internal sealed class TopBar : Border
         _url = state.GetProperty("browser").GetString() ?? "";
         _browser.IsChecked = _url.Length > 0;
         _open.IsVisible = _url.Length > 0;
+        ShowSpeed(state.GetProperty("learning"));
         _updating = false;
 
         _paused = state.GetProperty("paused").GetBoolean();

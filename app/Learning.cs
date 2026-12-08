@@ -41,6 +41,7 @@ internal sealed class LearningPanel : ScrollViewer
     private readonly TextBlock _battles = new() { Opacity = 0.7, FontSize = 12 };
     private readonly Slider _pace = new() { Minimum = 0, Maximum = 1, TickFrequency = 1, SmallChange = 1, IsSnapToTickEnabled = true };
     private readonly TextBlock _paceLabel = new() { TextWrapping = TextWrapping.Wrap };
+    private bool _unleashed;
     private readonly Dictionary<string, Slider> _sliders = [];
     private readonly Dictionary<string, NumericUpDown> _numbers = [];
     private readonly TextBlock _selected = new() { TextWrapping = TextWrapping.Wrap };
@@ -138,7 +139,9 @@ internal sealed class LearningPanel : ScrollViewer
         return ends;
     }
 
-    private void DescribePace(int cores, int max) => _paceLabel.Text = cores == 0
+    private void DescribePace(int cores, int max) => _paceLabel.Text = _unleashed
+        ? $"Unleashed: all {max} cores at full priority"
+        : cores == 0
         ? "Training pace: off, nobody learns"
         : cores >= max
             ? $"Training pace: maximum, all {max} cores"
@@ -186,6 +189,7 @@ internal sealed class LearningPanel : ScrollViewer
         _battles.Text = $"{learning.GetProperty("battles").GetInt64():N0} practice fights so far";
         _pace.Maximum = learning.GetProperty("max_pace").GetInt32();
         var pace = learning.GetProperty("pace").GetInt32();
+        _unleashed = learning.GetProperty("unleashed").GetBoolean();
         // Never move a slider someone is holding.
         if (!_pace.IsKeyboardFocusWithin && !_pace.IsPointerOver) _pace.Value = pace;
         DescribePace((int)_pace.Value, (int)_pace.Maximum);

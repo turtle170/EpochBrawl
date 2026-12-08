@@ -33,6 +33,8 @@ Run the same command again to update.
 - Pick a fighter and a side on the left, choose how many go down per click, then click or drag on
   the map. Walls, water and buildings are on the **Map** tab.
 - Eight fighters: Swordsman, Spear & Shield, Archer, Musketeer, Cavalry, Ninja, Healer, Bomber.
+- Fighters change the map. Spear & Shield raise barricades and Musketeers dig trenches, which
+  soften arrows and shots but not melee or bombs. **Clear** removes what fighters built.
 - Each has a basic attack (M1), skills and a special. Every third M1 hits harder. A hit stuns, so
   attacks chain into combos; the fifth hit of a combo frees the victim.
 - The gold bar is the special meter. It fills by dealing damage, taking it and healing.
@@ -41,6 +43,9 @@ Run the same command again to update.
 - The panel on the right controls learning (**Learning** button or `L` hides it): the training
   pace, from off to every processor core, how each fighter behaves, and saving, restoring or
   resetting what they have learned. Brains from v0.1 carry over; their old files are not changed.
+- **Unleashed**, in the top bar, trains on every core at full priority whatever the pace says, and
+  shows the steps learned per second. Expect heat, battery drain and some stutter. It is off each
+  time the game starts.
 
 ## Make your own characters
 
