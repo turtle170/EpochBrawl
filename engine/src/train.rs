@@ -115,6 +115,9 @@ const BENCHMARK_EVERY: u32 = 20;
 const ROLLBACK: f32 = 0.3;
 const SAVE_EVERY: u32 = 5;
 const SEGMENT: usize = 64;
+/// Charged for each decision in which a fighter neither hurt nor healed anyone. Without it waiting
+/// is free, and brains learn to stall until the time runs out.
+const IDLE_COST: f32 = 0.025;
 
 struct Past {
     net: Arc<Net>,
@@ -623,11 +626,13 @@ impl Recorder {
         let (gap, allies, enemies) = now;
         let closing = if gap.is_finite() && p.gap.is_finite() { (p.gap - gap).clamp(-1.5, 1.5) } else { 0.0 };
         let team = (p.enemies.saturating_sub(enemies) as f32 - p.allies.saturating_sub(allies) as f32) * s.teamwork * 0.3;
+        let idle = if tally.dealt <= 0.0 && tally.healed <= 0.0 { IDLE_COST * eager } else { 0.0 };
         (tally.dealt / 100.0 * s.reward_damage + tally.kills * s.reward_kill) * eager
             - tally.taken / 100.0 * s.reward_hurt * careful
             + tally.healed / 100.0 * s.reward_heal
             + team
             + closing * s.reward_closing * eager
+            - idle
     }
 
     fn situation(sim: &Sim, i: usize) -> (f32, usize, usize) {
@@ -891,6 +896,25 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("epochbrawl-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn waiting_is_not_free() {
+        let mut sim = Sim::new(roster(), 1);
+        sim.spawn(0, 0, 10.5, 10.5).unwrap();
+        sim.spawn(0, 1, 30.5, 10.5).unwrap();
+        let now = Recorder::situation(&sim, 0);
+        let (gap, allies, enemies) = now;
+        let p = Pending { obs: [0.0; OBS], mask: 1, action: Default::default(), logp: 0.0, value: 0.0, gap, allies, enemies };
+        let settings = Settings::default();
+        let mut reward = |dealt: f32, healed: f32| {
+            sim.fighters[0].tally.dealt = dealt;
+            sim.fighters[0].tally.healed = healed;
+            Recorder::reward(&mut sim, 0, &p, &settings, now)
+        };
+        assert!(reward(0.0, 0.0) < 0.0, "standing about costs something");
+        assert!(reward(10.0, 0.0) > 0.0, "hurting someone is worth it");
+        assert!(reward(0.0, 10.0) > 0.0, "so is healing");
     }
 
     #[test]
