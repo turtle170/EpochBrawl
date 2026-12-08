@@ -14,7 +14,7 @@
 
 - Free to build and publish; no new dependencies. No online play, accounts or data collection.
 - Network inputs and outputs keep their shape; brain files keep their format.
-- Walls 6 HP, 40 built tiles at most, 2 uses per fighter life, cooldown 8 s, range 10.
+- Walls 6 HP, 40 built tiles at most, 2 uses per fighter life, cooldown 8 s, range 6 for Barricade and 10 for Dig in.
 - Trench: projectile damage x0.4, walking speed x0.6; explosions and melee at full.
 - Unleashed: off at every launch, never saved; the `pace` file is not touched.
 - Never write to `~/Library/Application Support/EpochBrawl`. Test with `EPOCHBRAWL_DATA` or a copy.
