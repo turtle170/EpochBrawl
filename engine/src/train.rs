@@ -252,13 +252,18 @@ pub struct Hub {
     focus: RwLock<Vec<usize>>,
     /// Practice threads at work; zero means nobody learns at all.
     pace: AtomicU64,
+    /// Every core at full priority, whatever the pace says. Never saved.
+    unleashed: AtomicBool,
+    /// Experience learned from since launch.
+    learned: AtomicU64,
     stop: AtomicBool,
     pub battles: AtomicU64,
     dir: Option<PathBuf>,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
-/// The fastest pace: one practice thread on every core. Their lower priority keeps the game smooth.
+/// The fastest pace: one practice thread on every core. Their lower priority keeps the game smooth,
+/// until the player unleashes them.
 pub fn max_pace() -> u64 {
     std::thread::available_parallelism().map_or(2, |n| n.get() as u64)
 }
@@ -285,6 +290,8 @@ impl Hub {
             arena: RwLock::new(World::new()),
             focus: RwLock::new(Vec::new()),
             pace: AtomicU64::new(pace),
+            unleashed: AtomicBool::new(false),
+            learned: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             battles: AtomicU64::new(0),
             dir,
@@ -348,6 +355,23 @@ impl Hub {
             let _ = std::fs::create_dir_all(dir);
             let _ = std::fs::write(dir.join("pace"), cores.to_string());
         }
+    }
+
+    pub fn unleashed(&self) -> bool {
+        self.unleashed.load(Ordering::Relaxed)
+    }
+
+    pub fn set_unleashed(&self, on: bool) {
+        self.unleashed.store(on, Ordering::Relaxed);
+    }
+
+    pub fn learned(&self) -> u64 {
+        self.learned.load(Ordering::Relaxed)
+    }
+
+    /// Practice threads that should be at work right now.
+    fn working(&self) -> u64 {
+        if self.unleashed() { max_pace() } else { self.pace() }
     }
 
     fn brain_path(&self, folder: &str, name: &str) -> Option<PathBuf> {
@@ -424,7 +448,7 @@ impl Hub {
 
     /// Take finished experience; learn once there is enough of it.
     pub fn submit(&self, kind: &Arc<Kind>, mut samples: Vec<Sample>) {
-        if self.pace() == 0 || samples.is_empty() {
+        if self.working() == 0 || samples.is_empty() {
             return;
         }
         let settings = self.settings();
@@ -448,6 +472,7 @@ impl Hub {
         let Ok(mut study) = kind.study.try_lock() else { return };
         let Study { learner, rng, .. } = &mut *study;
         learner.update(&mut batch, &settings.hyper(), rng);
+        self.learned.fetch_add(batch.len() as u64, Ordering::Relaxed);
         if learner.net.params().any(|p| !p.is_finite()) {
             // Bad settings blew the numbers up: go back to the best brain known.
             let net = study.best.as_ref().map_or_else(|| Net::new(seed_of(&kind.def.name)), |b| b.1.clone());
@@ -510,16 +535,21 @@ impl Hub {
         }
     }
 
-    /// Start the background threads. Those above the current pace wait.
+    /// Start the background threads. Those not needed right now wait.
     pub fn start(self: &Arc<Self>) {
         let mut workers = lock(&self.workers);
         for index in workers.len() as u64..max_pace() {
             let hub = self.clone();
             let spawned = std::thread::Builder::new().name(format!("practice-{index}")).spawn(move || {
-                lower_priority();
+                let mut raised = false;
+                set_priority(raised);
                 let mut rng = Rng::new(seed_of("practice") ^ (index + 1).wrapping_mul(0x5851_F42D_4C95_7F2D));
                 while !hub.stop.load(Ordering::Relaxed) {
-                    if index >= hub.pace() {
+                    if hub.unleashed() != raised {
+                        raised = !raised;
+                        set_priority(raised);
+                    }
+                    if index >= hub.working() {
                         std::thread::sleep(Duration::from_millis(100));
                         continue;
                     }
@@ -545,16 +575,18 @@ fn seed_of(name: &str) -> u64 {
     name.bytes().fold(0x9E37u64, |h, b| h.wrapping_mul(1_000_003) ^ b as u64)
 }
 
-/// Keep practice from competing with the visible game.
-fn lower_priority() {
+/// Practice normally gives way to the visible game; Unleashed stops it doing so. Applies to the
+/// calling thread only.
+fn set_priority(raised: bool) {
     #[cfg(target_os = "macos")]
     {
         extern "C" {
             fn pthread_set_qos_class_self_np(class: u32, relative: i32) -> i32;
         }
         const QOS_CLASS_UTILITY: u32 = 0x11;
+        const QOS_CLASS_USER_INITIATED: u32 = 0x19;
         // SAFETY: only changes the scheduling class of the calling thread.
-        unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+        unsafe { pthread_set_qos_class_self_np(if raised { QOS_CLASS_USER_INITIATED } else { QOS_CLASS_UTILITY }, 0) };
     }
     #[cfg(windows)]
     {
@@ -563,9 +595,12 @@ fn lower_priority() {
             fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
         }
         const BELOW_NORMAL: i32 = -1;
+        const NORMAL: i32 = 0;
         // SAFETY: only changes the priority of the calling thread.
-        unsafe { SetThreadPriority(GetCurrentThread(), BELOW_NORMAL) };
+        unsafe { SetThreadPriority(GetCurrentThread(), if raised { NORMAL } else { BELOW_NORMAL }) };
     }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = raised;
 }
 
 struct Pending {
@@ -813,7 +848,7 @@ fn practice(hub: &Arc<Hub>, rng: &mut Rng) {
             break;
         }
         // Turning the pace to zero stops work at once, not at the end of the fight.
-        if hub.stop.load(Ordering::Relaxed) || hub.pace() == 0 {
+        if hub.stop.load(Ordering::Relaxed) || hub.working() == 0 {
             return;
         }
     }
@@ -929,6 +964,24 @@ mod tests {
         let generations: u64 = hub.kinds().iter().map(|k| k.generation.load(Ordering::Relaxed)).sum();
         assert!(generations >= 8, "only {generations} updates");
         assert_eq!(hub.battles.load(Ordering::Relaxed), 40);
+    }
+
+    #[test]
+    fn unleashed_trains_with_the_slider_off_and_leaves_it_alone() {
+        let hub = Hub::new(&roster(), None);
+        hub.set_pace(0);
+        hub.set_settings(Settings { batch: 256, ..Settings::default() });
+        assert!(!hub.unleashed(), "off at launch");
+        assert_eq!(hub.working(), 0);
+        hub.set_unleashed(true);
+        assert_eq!((hub.working(), hub.pace()), (max_pace(), 0));
+        let mut rng = Rng::new(1);
+        for _ in 0..10 {
+            practice(&hub, &mut rng);
+        }
+        assert!(hub.learned() > 0);
+        hub.set_unleashed(false);
+        assert_eq!(hub.working(), 0);
     }
 
     #[test]

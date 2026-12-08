@@ -292,7 +292,7 @@ mod tests {
         let pause = r#"{"cmd":"pause","on":true}"#;
         assert!(post("Origin: http://evil.example", pause).starts_with("HTTP/1.1 403"));
         assert!(post("X: y", pause).starts_with("HTTP/1.1 403"), "no origin");
-        for forbidden in [r#"{"cmd":"import","path":"/"}"#, r#"{"cmd":"brain","action":"reset"}"#, r#"{"cmd":"browser","on":false}"#, "junk"] {
+        for forbidden in [r#"{"cmd":"import","path":"/"}"#, r#"{"cmd":"brain","action":"reset"}"#, r#"{"cmd":"browser","on":false}"#, r#"{"cmd":"unleash","on":true}"#, "junk"] {
             assert!(post(&own, forbidden).starts_with("HTTP/1.1 403"), "{forbidden}");
         }
         assert_eq!(web.commands().count(), 0);

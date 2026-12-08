@@ -59,6 +59,8 @@ enum Command {
     Squad { size: usize },
     /// Practice threads: zero stops all learning.
     Pace { cores: u64 },
+    /// All cores at full priority, whatever the pace.
+    Unleash { on: bool },
     /// Any subset of the learning settings.
     Tune { settings: serde_json::Map<String, serde_json::Value> },
     TuneDefaults,
@@ -274,6 +276,7 @@ impl Game {
             Command::Clear => self.clear(),
             Command::Squad { size } => self.squad = size.clamp(1, MAX_SQUAD),
             Command::Pace { cores } => self.hub()?.set_pace(cores),
+            Command::Unleash { on } => self.hub()?.set_unleashed(on),
             Command::Tune { settings } => {
                 let hub = self.hub()?;
                 let mut merged = serde_json::to_value(hub.settings()).map_err(|e| e.to_string())?;
@@ -439,6 +442,8 @@ impl Game {
             serde_json::json!({
                 "pace": h.pace(),
                 "max_pace": train::max_pace(),
+                "unleashed": h.unleashed(),
+                "learned": h.learned(),
                 "battles": h.battles.load(std::sync::atomic::Ordering::Relaxed),
                 "settings": h.settings(),
             })
@@ -552,6 +557,7 @@ mod tests {
     fn tuning_commands_reach_the_learning_settings() {
         let mut game = game();
         assert!(game.command(r#"{"cmd":"pace","cores":0}"#).is_err(), "no learning attached");
+        assert!(game.command(r#"{"cmd":"unleash","on":true}"#).is_err(), "no learning attached");
         game.hub = Some(Hub::new(&game.sim.defs, None));
         game.command(r#"{"cmd":"tune","settings":{"aggression":0.9,"batch":1}}"#).unwrap();
         let s = game.state();
@@ -563,6 +569,10 @@ mod tests {
         assert!(game.command(r#"{"cmd":"pace","cores":-1}"#).is_err());
         game.command(r#"{"cmd":"tune_defaults"}"#).unwrap();
         assert_eq!(game.state()["learning"]["pace"], 0, "defaults leave the pace alone");
+        game.command(r#"{"cmd":"unleash","on":true}"#).unwrap();
+        assert_eq!(game.state()["learning"]["unleashed"], true);
+        assert_eq!(game.state()["learning"]["learned"], 0);
+        game.command(r#"{"cmd":"unleash","on":false}"#).unwrap();
         game.command(r#"{"cmd":"brain","action":"reset","kind":2}"#).unwrap();
         click(&mut game, 500.0, 400.0);
         for _ in 0..30 {
