@@ -3,6 +3,8 @@
 use crate::fighter::{FighterDef, Look, Move, MoveKind, BASIC, SLOTS, SPECIAL};
 use crate::script::{self, Effect};
 use crate::world::{Cell, World, H, UNREACHABLE, W};
+use std::cell::RefCell;
+use std::collections::HashMap;
 
 pub const TICK: f32 = 1.0 / 30.0;
 /// A fighter picks a new action this often.
@@ -214,7 +216,12 @@ pub struct Sim {
     paths: Vec<Vec<u16>>,
     high: Vec<u16>,
     paths_version: u32,
+    /// Paths to cover tiles, by tile, valid for one version of the world. Fighters ask every tick.
+    cover_fields: RefCell<(u32, HashMap<usize, Vec<u16>>)>,
 }
+
+/// The most cover paths remembered at once.
+const COVER_PATHS: usize = 32;
 
 impl Sim {
     pub fn new(defs: Vec<FighterDef>, seed: u64) -> Self {
@@ -230,6 +237,7 @@ impl Sim {
             paths: vec![Vec::new(); SIDES],
             high: Vec::new(),
             paths_version: 0,
+            cover_fields: Default::default(),
         }
     }
 
@@ -483,8 +491,12 @@ impl Sim {
             }
             movement::COVER => match me.cover {
                 Some(c) if c != me.cell() => {
-                    let field = self.world.flow_field([c]);
-                    along(&field).unwrap_or((0.0, 0.0, None))
+                    let mut cache = self.cover_fields.borrow_mut();
+                    if cache.0 != self.world.version || cache.1.len() >= COVER_PATHS {
+                        *cache = (self.world.version, HashMap::new());
+                    }
+                    let field = cache.1.entry(c.index()).or_insert_with(|| self.world.flow_field([c]));
+                    along(field).unwrap_or((0.0, 0.0, None))
                 }
                 _ => (0.0, 0.0, None),
             },
@@ -1077,6 +1089,41 @@ mod tests {
             }
             sim.step();
         }
+    }
+
+    /// Which way a fighter at (10.5, 10.5) walks to reach cover at (14, 10).
+    fn cover_heading(sim: &mut Sim) -> (f32, f32, Option<i32>) {
+        sim.fighters[0].action.movement = movement::COVER;
+        sim.fighters[0].cover = Some(Cell::new(14, 10, 0));
+        sim.heading(0)
+    }
+
+    #[test]
+    fn the_way_to_cover_changes_when_a_wall_goes_up() {
+        let mut sim = Sim::new(roster(), 1);
+        sim.spawn(0, 0, 10.5, 10.5).unwrap();
+        let open = cover_heading(&mut sim);
+        for y in 5..16 {
+            sim.world.build_wall(Cell::new(12, y, 0));
+        }
+        let walled = cover_heading(&mut sim);
+        assert_ne!(open, walled, "the wall is in the way");
+        let mut fresh = Sim::new(roster(), 1);
+        fresh.world = sim.world.clone();
+        fresh.spawn(0, 0, 10.5, 10.5).unwrap();
+        assert_eq!(walled, cover_heading(&mut fresh), "a remembered path must not outlive the wall");
+    }
+
+    #[test]
+    fn remembered_paths_to_cover_stay_few() {
+        let mut sim = Sim::new(roster(), 1);
+        sim.spawn(0, 0, 10.5, 10.5).unwrap();
+        sim.fighters[0].action.movement = movement::COVER;
+        for x in 0..40 {
+            sim.fighters[0].cover = Some(Cell::new(x, 3, 0));
+            sim.heading(0);
+        }
+        assert!(sim.cover_fields.borrow().1.len() <= COVER_PATHS);
     }
 
     fn duel(a: usize, b: usize, seed: u64) -> Sim {

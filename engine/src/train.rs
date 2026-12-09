@@ -273,7 +273,9 @@ pub struct Hub {
 /// The fastest pace: one practice thread on every core. Their lower priority keeps the game smooth,
 /// until the player unleashes them.
 pub fn max_pace() -> u64 {
-    std::thread::available_parallelism().map_or(2, |n| n.get() as u64)
+    // Asked on every check by every thread, and the answer is a system call.
+    static CORES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(2, |n| n.get() as u64))
 }
 
 impl Hub {
